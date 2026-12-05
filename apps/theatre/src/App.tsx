@@ -285,6 +285,16 @@ export function App() {
   const isCustomProgramme =
     Boolean(programmeId.trim()) &&
     !['opus', 'flac', '2001', '3001'].includes(programmeId.trim().toLowerCase());
+  const isVideoProgramme = isCustomProgramme && programmeInfo?.category === 'video';
+  const displayCodecLabel = telemetry
+    ? telemetry.video
+      ? `H.264 ${telemetry.video.width}×${telemetry.video.height} · ${formatCodecTag(telemetry.codec)}`
+      : formatCodecTag(telemetry.codec)
+    : isVideoProgramme
+      ? 'H.264 · AAC'
+      : isCustomProgramme && programmeInfo?.codec
+        ? formatCodecTag(programmeInfo.codec)
+        : formatCodecTag(refCodec);
   const displayTitle = isCustomProgramme
     ? programmeInfo && programmeInfo.requestedId === programmeId.trim() && programmeInfo.foundInDb
       ? programmeInfo.name
@@ -669,10 +679,10 @@ export function App() {
             <div className="transport-group">
               <span className="format-whisper num">
                 {telemetry
-                  ? `${activeTransportTag} · ${formatCodecTag(telemetry.codec)} · ${telemetry.sampleRate / 1000} kHz${
+                  ? `${activeTransportTag} · ${displayCodecLabel} · ${telemetry.sampleRate / 1000} kHz${
                       latency4s ? ` · ${latency4s.avg} ms` : telemetry.latencyMs !== null ? ` · ${telemetry.latencyMs} ms` : ''
                     }`
-                  : `${activeTransportTag} · ${formatCodecTag(refCodec)} · 48 kHz`}
+                  : `${isVideoProgramme && transport === 'auto' ? 'LL-HLS' : activeTransportTag} · ${displayCodecLabel} · 48 kHz`}
               </span>
               <button
                 className="ctrl-btn"
@@ -721,12 +731,22 @@ export function App() {
                     <div className="k">Loudness</div>
                     <div className="v num">{meter ? `${meter.lufs.toFixed(1)} LUFS` : '—'}</div>
                   </div>
-                  <div className="ops-tile">
-                    <div className="k">Phase</div>
-                    <div className="v num">
-                      {meter ? `${meter.correlation >= 0 ? '+' : ''}${meter.correlation.toFixed(2)}` : '—'}
+                  {telemetry?.video ? (
+                    <div className="ops-tile">
+                      <div className="k">Video</div>
+                      <div className="v num">
+                        {telemetry.video.width}×{telemetry.video.height} · {telemetry.video.fps} fps
+                      </div>
+                      <div className="sub num">A/V drift {telemetry.video.avDriftMs} ms</div>
                     </div>
-                  </div>
+                  ) : (
+                    <div className="ops-tile">
+                      <div className="k">Phase</div>
+                      <div className="v num">
+                        {meter ? `${meter.correlation >= 0 ? '+' : ''}${meter.correlation.toFixed(2)}` : '—'}
+                      </div>
+                    </div>
+                  )}
                   <div className="ops-tile">
                     <div className="k">Jitter</div>
                     <div className="v num">{telemetry ? `${telemetry.jitterMs.toFixed(1)} ms` : '—'}</div>
@@ -752,9 +772,9 @@ export function App() {
                   <span className="arrow">→</span>
                   <span>{telemetry ? telemetry.edgeNode : activeEdgeDisplay?.id ?? 'auto'}</span>
                   <span className="arrow">→</span>
-                  <span>{(telemetry?.transport ?? transport).toUpperCase()}</span>
+                  <span>{(telemetry?.transport ?? (isVideoProgramme && transport === 'auto' ? 'll-hls' : transport)).toUpperCase()}</span>
                   <span className="arrow">→</span>
-                  <span>{telemetry ? formatCodecTag(telemetry.codec) : formatCodecTag(refCodec)}</span>
+                  <span>{displayCodecLabel}</span>
                 </div>
 
                 <div style={{ marginTop: 16 }}>
@@ -786,7 +806,13 @@ export function App() {
               </div>
               <div className="ops-panel-body">
                 <div className="ops-tabs">
-                  {TRANSPORTS.map((t) => (
+                  {(isVideoProgramme
+                    ? [
+                        { id: 'auto' as TransportPreference, label: 'Auto (LL-HLS)' },
+                        { id: 'll-hls' as TransportPreference, label: 'LL-HLS fMP4' },
+                      ]
+                    : TRANSPORTS
+                  ).map((t) => (
                     <button
                       key={t.id}
                       className={`ops-tab ${transport === t.id ? 'active' : ''}`}
@@ -797,20 +823,36 @@ export function App() {
                   ))}
                 </div>
 
-                <div className="ops-tabs">
-                  <button
-                    className={`ops-tab ${refCodec === 'opus-custom' ? 'active' : ''}`}
-                    onClick={() => handleSelectRefCodec('opus-custom')}
-                  >
-                    Opus 1 ms (3001)
-                  </button>
-                  <button
-                    className={`ops-tab ${refCodec === 'flac' ? 'active' : ''}`}
-                    onClick={() => handleSelectRefCodec('flac')}
-                  >
-                    FLAC 24-bit (2001)
-                  </button>
-                </div>
+                {!isCustomProgramme && (
+                  <div className="ops-tabs">
+                    <button
+                      className={`ops-tab ${refCodec === 'opus-custom' ? 'active' : ''}`}
+                      onClick={() => handleSelectRefCodec('opus-custom')}
+                    >
+                      Opus 1 ms (3001)
+                    </button>
+                    <button
+                      className={`ops-tab ${refCodec === 'flac' ? 'active' : ''}`}
+                      onClick={() => handleSelectRefCodec('flac')}
+                    >
+                      FLAC 24-bit (2001)
+                    </button>
+                  </div>
+                )}
+
+                {isCustomProgramme && (
+                  <div className="ops-chain" style={{ marginTop: 0, marginBottom: 12 }}>
+                    <span>{isVideoProgramme ? 'Video Stream' : 'Audio Stream'}</span>
+                    <span className="arrow">·</span>
+                    <span>{displayCodecLabel}</span>
+                    {programmeInfo?.meshStreamId && (
+                      <>
+                        <span className="arrow">·</span>
+                        <span>mesh {programmeInfo.meshStreamId}</span>
+                      </>
+                    )}
+                  </div>
+                )}
 
                 <div className="ops-field">
                   <label>Programme ULID / Stream ID</label>
