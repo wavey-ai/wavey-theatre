@@ -1,6 +1,7 @@
 // WebTransport HTTP/3 Unreliable Datagram transport for lowest-latency AEP1 delivery (~10-25 ms glass-to-ear).
 
 import { Aep1Reassembler, subscriptionMessage, type FecDecoder } from '../aep1';
+import { isVep1Datagram, Vep1Reassembler } from '../vep1';
 import { payloadKindToCodec, type EncodedAudioUnit, type MediaTransport, type TransportSink } from './transport';
 
 export interface WebTransportConfig {
@@ -28,6 +29,7 @@ export class WebTransportLane implements MediaTransport {
   readonly isUnreliableUdp = true;
   private readonly cfg: WebTransportConfig;
   private readonly reassembler: Aep1Reassembler;
+  private readonly videoReassembler = new Vep1Reassembler();
   private readonly now: () => number;
   private wt: WebTransport | undefined;
   private stopped = false;
@@ -119,6 +121,35 @@ export class WebTransportLane implements MediaTransport {
         if (!value) continue;
         this.lastDatagramAt = this.now();
         const bytes = value as Uint8Array;
+        if (isVep1Datagram(bytes)) {
+          const prevDrops = this.videoReassembler.stats.droppedIncompleteFrames;
+          const vFrame = this.videoReassembler.push(bytes);
+          if (vFrame) {
+            this.gotMedia = true;
+            const t = this.now();
+            if (this.lastArrival !== undefined) this.cfg.sink.onArrivalGap(t - this.lastArrival);
+            this.lastArrival = t;
+            this.cfg.sink.onVideoUnits?.(
+              [
+                {
+                  codec: vFrame.codec,
+                  isKeyframe: vFrame.isKeyframe,
+                  ptsUs: vFrame.ptsUs,
+                  ...(vFrame.widthHint ? { width: vFrame.widthHint } : {}),
+                  ...(vFrame.heightHint ? { height: vFrame.heightHint } : {}),
+                  ...(vFrame.description ? { description: vFrame.description } : {}),
+                  data: vFrame.data,
+                },
+              ],
+              {
+                bytes: bytes.byteLength,
+                droppedVideoFrames: this.videoReassembler.stats.droppedIncompleteFrames - prevDrops,
+                needsKeyframe: this.videoReassembler.stats.needsKeyframe,
+              },
+            );
+          }
+          continue;
+        }
         const epochs = this.reassembler.push(bytes);
         if (epochs.length === 0) continue;
         this.gotMedia = true;

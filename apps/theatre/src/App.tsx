@@ -28,8 +28,23 @@ const TRANSPORTS: { id: TransportPreference; label: string; hint: string }[] = [
   { id: 'll-hls', label: 'Custom LL-HLS', hint: '~60–150 ms' },
 ];
 
+const DEFAULT_GLOBAL_EDGES: MeshEdgeInfo[] = [
+  { id: 'new-edge-1', region: 'us-east', healthy: true },
+  { id: 'chi-edge-1', region: 'us-ord', healthy: true },
+  { id: 'mia-edge-1', region: 'us-mia', healthy: true },
+  { id: 'los-edge-1', region: 'us-lax', healthy: true },
+  { id: 'sao-edge-1', region: 'br-gru', healthy: true },
+  { id: 'lon-edge-1', region: 'gb-lon', healthy: true },
+  { id: 'ams-edge-1', region: 'nl-ams', healthy: true },
+  { id: 'tok-edge-1', region: 'ap-northeast', healthy: true },
+  { id: 'sin-edge-1', region: 'ap-south', healthy: true },
+  { id: 'mum-edge-1', region: 'ap-west', healthy: true },
+  { id: 'syd-edge-1', region: 'ap-southeast', healthy: true },
+];
+
 export function App() {
   const engineRef = useRef<WaveyPlayerEngine | null>(null);
+  const videoCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [transport, setTransport] = useState<TransportPreference>('auto');
   const [state, setState] = useState<PlayerState>('idle');
@@ -37,7 +52,8 @@ export function App() {
   const [meter, setMeter] = useState<AudioMeterFrame | null>(null);
   const [apiUrl, setApiUrl] = useState('https://api.wavey.io');
   const [token, setToken] = useState('');
-  const [meshEdges, setMeshEdges] = useState<MeshEdgeInfo[]>([]);
+  const [directUrl, setDirectUrl] = useState('');
+  const [meshEdges, setMeshEdges] = useState<MeshEdgeInfo[]>(DEFAULT_GLOBAL_EDGES);
   const [selectedEdges, setSelectedEdges] = useState<string[]>([]);
   const [volume, setVolume] = useState(0.9);
   const [error, setError] = useState('');
@@ -48,6 +64,8 @@ export function App() {
   useEffect(() => {
     const engine = new WaveyPlayerEngine();
     engineRef.current = engine;
+    if (videoCanvasRef.current) engine.setVideoCanvas(videoCanvasRef.current);
+    (window as unknown as { __waveyEngine?: WaveyPlayerEngine }).__waveyEngine = engine;
     const unsub = engine.on({
       state: (s) => setState(s),
       telemetry: (t) => setTelemetry(t),
@@ -88,8 +106,22 @@ export function App() {
   async function handleStartLive() {
     setError('');
     if (!engineRef.current) return;
+    if (videoCanvasRef.current) engineRef.current.setVideoCanvas(videoCanvasRef.current);
+    if (directUrl.trim()) {
+      try {
+        if (transport === 'webrtc-udp') {
+          await engineRef.current.connectDirectWebRtcUdp(directUrl.trim(), { canvas: videoCanvasRef.current });
+        } else {
+          await engineRef.current.connectDirectLlHls(directUrl.trim(), { canvas: videoCanvasRef.current });
+        }
+        return;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return;
+      }
+    }
     if (!token.trim()) {
-      setError('Paste a listener access token to connect to api.wavey.io, or click "Studio AEP1 Loopback" to audition the engine locally.');
+      setError('Paste a listener access token (or direct LL-HLS / WHEP URL), or click "Studio AEP1 Loopback" to audition locally.');
       return;
     }
     try {
@@ -157,7 +189,22 @@ export function App() {
       <div className="grid">
         {/* Main Stage + Signal Path Lens */}
         <div className="card">
-          <canvas ref={canvasRef} className="stage-canvas" width={1100} height={420} />
+          <div style={{ position: 'relative' }}>
+            <canvas
+              ref={videoCanvasRef}
+              className="stage-canvas"
+              width={1100}
+              height={420}
+              style={{ display: telemetry?.video?.decodedFrames ? 'block' : 'none' }}
+            />
+            <canvas
+              ref={canvasRef}
+              className="stage-canvas"
+              width={1100}
+              height={420}
+              style={{ display: telemetry?.video?.decodedFrames ? 'none' : 'block' }}
+            />
+          </div>
 
           <div className="stage-controls">
             <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
@@ -263,6 +310,14 @@ export function App() {
               <div className="label">Wire Rate</div>
               <div className="val">{telemetry ? `${telemetry.kbpsIn} kbps` : '—'}</div>
             </div>
+            <div className="metric-box">
+              <div className="label">Video / A-V Drift</div>
+              <div className="val">
+                {telemetry?.video
+                  ? `${telemetry.video.width}x${telemetry.video.height}@${telemetry.video.fps} · ${telemetry.video.avDriftMs}ms`
+                  : 'Audio only'}
+              </div>
+            </div>
           </div>
         </div>
 
@@ -281,6 +336,14 @@ export function App() {
                 placeholder="eyJhbGciOiJIUzI1NiIs..."
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label>Direct LL-HLS (.m3u8) or WebRTC WHEP URL (optional)</label>
+              <input
+                placeholder="https://.../live/2001/index.m3u8?t=..."
+                value={directUrl}
+                onChange={(e) => setDirectUrl(e.target.value)}
               />
             </div>
             <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 8 }}>

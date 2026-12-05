@@ -109,6 +109,19 @@ export interface SignalPathTelemetry {
   kbpsIn: number;
   /** Whether the active transport is using unreliable UDP datagrams (WebTransport or WebRTC UDP). */
   isUnreliableUdp: boolean;
+  /** Live video decode/render stats when a video track is active. */
+  video?: {
+    codec: string;
+    width: number;
+    height: number;
+    decodedFrames: number;
+    renderedFrames: number;
+    droppedFrames: number;
+    waitingForKeyframe: boolean;
+    avDriftMs: number;
+    fps: number;
+    decodeLatencyMs: number;
+  };
 }
 
 export interface DecodedPcmFrame {

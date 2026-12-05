@@ -18,6 +18,7 @@ import { CustomLlHlsLane } from './transports/ll-hls';
 import type { EncodedAudioUnit, MediaTransport, TransportFailure } from './transports/transport';
 import { WebRtcUdpLane } from './transports/webrtc-udp';
 import { WebTransportLane } from './transports/webtransport';
+import { WaveyVideoPlayer, type EncodedVideoUnit } from './video/video-player';
 import type {
   AudioMeterFrame,
   CodecKind,
@@ -71,6 +72,9 @@ export class WaveyPlayerEngine {
   private ctx: AudioContext | undefined;
   private worklet: AudioWorkletNode | undefined;
   private decoder: WaveyAudioDecoder | undefined;
+  private videoPlayer: WaveyVideoPlayer | undefined;
+  private videoCanvas: HTMLCanvasElement | null = null;
+  private lastAudioPtsSamples: number | null = null;
   private activeTransport: MediaTransport | undefined;
   private loopbackTimer: ReturnType<typeof setInterval> | undefined;
   private session: ListenSession | undefined;
@@ -108,10 +112,79 @@ export class WaveyPlayerEngine {
     this.worklet?.port.postMessage({ t: 'volume', value: this.volume });
   }
 
+  /** Attaches the <canvas> element where decoded WebCodecs video frames are painted. */
+  setVideoCanvas(canvas: HTMLCanvasElement | null): void {
+    this.videoCanvas = canvas;
+    this.videoPlayer?.setCanvas(canvas);
+  }
+
   resync(): void {
     this.activeTransport?.resync?.();
+    this.videoPlayer?.requestKeyframeSync();
     const keepFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
     this.worklet?.port.postMessage({ t: 'trim', keep: keepFrames });
+  }
+
+  /** Direct connection to a custom LL-HLS playlist URL (video + audio fMP4 or SoundKit), bypassing /v1/listen. */
+  async connectDirectLlHls(
+    playlistUrl: string,
+    opts: { codec?: CodecKind; sampleRate?: number; channels?: 1 | 2; frameUs?: number; mode?: 'auto' | 'parts' | 'tail'; fetchImpl?: typeof fetch; canvas?: HTMLCanvasElement | null } = {},
+  ): Promise<void> {
+    this.stop();
+    if (opts.canvas !== undefined) this.videoCanvas = opts.canvas;
+    this.setState('connecting');
+    this.currentCodec = opts.codec ?? 'pcm';
+    this.currentSampleRate = opts.sampleRate ?? 48_000;
+    this.currentChannels = opts.channels ?? 2;
+    this.currentFrameUs = opts.frameUs ?? 20_000;
+    this.targetMs = DEFAULT_BUFFER_MS['ll-hls'];
+    this.activeEdge = { node: new URL(playlistUrl).host, region: 'direct', site: 'LL-HLS Direct', distance_km: 0, load: 0, lanes: { hls: { url: playlistUrl } } };
+
+    await this.setupAudioPipeline(undefined);
+    this.ensureVideoPlayer();
+    const lane = new CustomLlHlsLane({
+      url: playlistUrl,
+      codec: this.currentCodec,
+      sampleRate: this.currentSampleRate,
+      channels: this.currentChannels,
+      frameUs: this.currentFrameUs,
+      ...(opts.mode ? { mode: opts.mode } : {}),
+      ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+      sink: this.makeDirectSink(),
+    });
+    this.activeTransport = lane;
+    await lane.start();
+    this.setState('playing');
+  }
+
+  /** Direct connection to a WHEP Unreliable WebRTC UDP DataChannel endpoint carrying AEP1 + VEP1 datagrams. */
+  async connectDirectWebRtcUdp(
+    whepUrl: string,
+    opts: { edgeTicket?: string; aep1SessionId?: string; codec?: CodecKind; fetchImpl?: typeof fetch; RTCPeerConnectionCtor?: typeof RTCPeerConnection; canvas?: HTMLCanvasElement | null } = {},
+  ): Promise<void> {
+    this.stop();
+    if (opts.canvas !== undefined) this.videoCanvas = opts.canvas;
+    this.setState('connecting');
+    this.currentCodec = opts.codec ?? 'pcm';
+    this.currentSampleRate = 48_000;
+    this.currentChannels = 2;
+    this.currentFrameUs = 10_000;
+    this.targetMs = DEFAULT_BUFFER_MS['webrtc-udp'];
+    this.activeEdge = { node: new URL(whepUrl).host, region: 'direct', site: 'WebRTC UDP Direct', distance_km: 0, load: 0, lanes: { rtc: { url: whepUrl } } };
+
+    await this.setupAudioPipeline(undefined);
+    this.ensureVideoPlayer();
+    const lane = new WebRtcUdpLane({
+      url: whepUrl,
+      ...(opts.edgeTicket ? { edgeTicket: opts.edgeTicket } : {}),
+      ...(opts.aep1SessionId ? { aep1SessionId: opts.aep1SessionId } : {}),
+      ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+      ...(opts.RTCPeerConnectionCtor ? { RTCPeerConnectionCtor: opts.RTCPeerConnectionCtor } : {}),
+      sink: this.makeDirectSink(),
+    });
+    this.activeTransport = lane;
+    await lane.start();
+    this.setState('playing');
   }
 
   /** Connects to a live Wavey Cloud stream via POST /v1/listen and starts the lowest-latency transport available. */
@@ -293,6 +366,9 @@ export class WaveyPlayerEngine {
     }
     this.activeTransport?.stop();
     this.activeTransport = undefined;
+    this.videoPlayer?.stop();
+    this.videoPlayer = undefined;
+    this.lastAudioPtsSamples = null;
     this.decoder?.close();
     this.decoder = undefined;
     try {
@@ -389,10 +465,52 @@ export class WaveyPlayerEngine {
     throw lastErr ?? new Error('No compatible transport could connect to any edge');
   }
 
+  private ensureVideoPlayer(): WaveyVideoPlayer {
+    if (!this.videoPlayer) {
+      this.videoPlayer = new WaveyVideoPlayer({
+        canvas: this.videoCanvas,
+        getAudioClockUs: () =>
+          this.lastAudioPtsSamples !== null ? Math.round((this.lastAudioPtsSamples * 1_000_000) / this.currentSampleRate) : null,
+        onError: (err) => this.listeners.error?.(err),
+      });
+    }
+    return this.videoPlayer;
+  }
+
+  private makeDirectSink() {
+    return {
+      onUnits: (units: EncodedAudioUnit[], meta: { bytes: number; behindMs?: number; raptorqRepairs?: number }) =>
+        this.handleUnits(units, meta),
+      onVideoUnits: (units: EncodedVideoUnit[], meta: { bytes: number; needsKeyframe?: boolean }) =>
+        this.handleVideoUnits(units, meta),
+      onLoss: (lost: number) => {
+        this.lostUnits += lost;
+      },
+      onArrivalGap: (gapMs: number) => {
+        const diff = Math.abs(gapMs - this.lastGapMs);
+        this.lastGapMs = gapMs;
+        this.jitterMs = this.jitterMs * 0.85 + diff * 0.15;
+      },
+      onFailure: (f: TransportFailure) => {
+        this.listeners.error?.(new Error(`${f.kind}: ${f.message}`));
+        if (!f.recoverable) this.setState('failed');
+      },
+    };
+  }
+
+  private handleVideoUnits(units: EncodedVideoUnit[], meta: { bytes: number; needsKeyframe?: boolean }): void {
+    this.bytesWindow += meta.bytes;
+    const vp = this.ensureVideoPlayer();
+    if (meta.needsKeyframe) vp.requestKeyframeSync();
+    for (const u of units) vp.push(u);
+  }
+
   private buildTransport(kind: TransportKind, edge: EdgeCandidate, cfg: ConnectConfig): MediaTransport | null {
     const sink = {
       onUnits: (units: EncodedAudioUnit[], meta: { bytes: number; behindMs?: number; raptorqRepairs?: number }) =>
         this.handleUnits(units, meta),
+      onVideoUnits: (units: EncodedVideoUnit[], meta: { bytes: number; needsKeyframe?: boolean }) =>
+        this.handleVideoUnits(units, meta),
       onLoss: (lost: number) => {
         this.lostUnits += lost;
         if (this.decoder) {
@@ -485,6 +603,7 @@ export class WaveyPlayerEngine {
   private handleWorkletStats(m: WorkletStatsMessage): void {
     if (m.t !== 'stats') return;
     if (m.state === 'playing' && this.state !== 'playing') this.setState('playing');
+    if (m.playingPts !== undefined) this.lastAudioPtsSamples = m.playingPts;
     this.listeners.meter?.(m.meter);
 
     const bufferMs = Math.round((m.buffered * 1000) / this.currentSampleRate);
@@ -492,6 +611,7 @@ export class WaveyPlayerEngine {
       m.playingPubMs !== undefined
         ? Math.max(0, Math.round(m.wallMs + this.clockOffsetMs - m.playingPubMs))
         : null;
+    const vStats = this.videoPlayer?.getStats();
 
     this.listeners.telemetry?.({
       state: this.state,
@@ -515,6 +635,7 @@ export class WaveyPlayerEngine {
       playingPtsSamples: m.playingPts ?? 0,
       kbpsIn: this.kbpsIn,
       isUnreliableUdp: this.activeTransport?.isUnreliableUdp ?? false,
+      ...(vStats && vStats.decodedFrames > 0 ? { video: vStats } : {}),
     });
   }
 

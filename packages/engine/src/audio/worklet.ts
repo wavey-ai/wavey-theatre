@@ -1,8 +1,6 @@
-// Inline AudioWorkletProcessor source: renders planar PCM from PlanarRing AND computes
-// real-time stereo True-Peak dBFS, RMS dBFS, momentary LUFS, phase correlation,
-// and 32-band energy spectrum right inside the real-time audio thread!
-
-import { PlanarRing, PlayoutController, TimeMarks } from './ring';
+// Inline AudioWorkletProcessor source written as pure, self-contained ES2020 JS
+// (never relies on Function.prototype.toString() of transpiled/minified TS classes,
+// so Vite / Rollup / esbuild / Terser production builds never inject missing helpers like __publicField).
 
 export const WORKLET_PROCESSOR_NAME = 'wavey-theatre-playout';
 
@@ -29,9 +27,140 @@ export interface WorkletStatsMessage {
 
 export function buildWorkletSource(): string {
   return `"use strict";
-const PlanarRing = (${PlanarRing.toString()});
-const PlayoutController = (${PlayoutController.toString()});
-const TimeMarks = (${TimeMarks.toString()});
+class PlanarRing {
+  constructor(channels, capacity) {
+    this.channels = channels;
+    this.capacity = capacity;
+    this.buffers = [];
+    for (let c = 0; c < channels; c++) this.buffers.push(new Float32Array(capacity));
+    this.readPos = 0;
+    this.writePos = 0;
+    this.size = 0;
+    this.writtenTotal = 0;
+    this.readTotal = 0;
+  }
+  write(planar, frames) {
+    const space = this.capacity - this.size;
+    const n = frames < space ? frames : space;
+    if (n <= 0) return 0;
+    const first = Math.min(n, this.capacity - this.writePos);
+    const second = n - first;
+    for (let c = 0; c < this.channels; c++) {
+      const src = planar[c] || planar[0];
+      const dst = this.buffers[c];
+      dst.set(src.subarray(0, first), this.writePos);
+      if (second > 0) dst.set(src.subarray(first, n), 0);
+    }
+    this.writePos = (this.writePos + n) % this.capacity;
+    this.size += n;
+    this.writtenTotal += n;
+    return n;
+  }
+  read(outputs, frames) {
+    const n = frames < this.size ? frames : this.size;
+    if (n <= 0) return 0;
+    const first = Math.min(n, this.capacity - this.readPos);
+    const second = n - first;
+    for (let c = 0; c < outputs.length; c++) {
+      const src = this.buffers[c < this.channels ? c : 0];
+      const dst = outputs[c];
+      dst.set(src.subarray(this.readPos, this.readPos + first), 0);
+      if (second > 0) dst.set(src.subarray(0, second), first);
+    }
+    this.readPos = (this.readPos + n) % this.capacity;
+    this.size -= n;
+    this.readTotal += n;
+    return n;
+  }
+  skip(frames) {
+    const n = frames < this.size ? frames : this.size;
+    if (n <= 0) return 0;
+    this.readPos = (this.readPos + n) % this.capacity;
+    this.size -= n;
+    this.readTotal += n;
+    return n;
+  }
+  clear() {
+    this.readPos = 0;
+    this.writePos = 0;
+    this.size = 0;
+  }
+}
+
+class PlayoutController {
+  constructor(targetFrames, slackFrames) {
+    this.target = targetFrames;
+    this.slack = slackFrames;
+    this.state = 'buffering';
+    this.underruns = 0;
+    this.droppedFrames = 0;
+    this.playedFrames = 0;
+    this.firstAudioAt = -1;
+  }
+  render(ring, outputs, frames) {
+    if (this.state === 'idle') {
+      for (let c = 0; c < outputs.length; c++) outputs[c].fill(0);
+      return;
+    }
+    if (this.state === 'buffering') {
+      if (ring.size < this.target) {
+        for (let c = 0; c < outputs.length; c++) outputs[c].fill(0);
+        return;
+      }
+      this.state = 'playing';
+      if (this.firstAudioAt < 0) this.firstAudioAt = ring.readTotal;
+    }
+    const maxAllowed = this.target + this.slack;
+    if (ring.size > maxAllowed) {
+      this.droppedFrames += ring.skip(ring.size - this.target);
+    }
+    const got = ring.read(outputs, frames);
+    this.playedFrames += got;
+    if (got < frames) {
+      this.underruns += 1;
+      for (let c = 0; c < outputs.length; c++) {
+        const ch = outputs[c];
+        const last = got > 0 ? ch[got - 1] : 0;
+        const fade = Math.min(16, frames - got);
+        for (let i = 0; i < fade; i++) ch[got + i] = last * (1 - (i + 1) / (fade + 1));
+        ch.fill(0, got + fade);
+      }
+      this.state = 'buffering';
+    }
+  }
+}
+
+class TimeMarks {
+  constructor(rate) {
+    this.sampleRate = rate;
+    this.marks = [];
+  }
+  mark(writtenSample, pubMs, pts) {
+    const entry = { sample: writtenSample };
+    if (pubMs !== undefined) entry.pubMs = pubMs;
+    if (pts !== undefined) entry.pts = pts;
+    this.marks.push(entry);
+    if (this.marks.length > 64) this.marks.shift();
+  }
+  lookup(readSample) {
+    let best = null;
+    for (let i = this.marks.length - 1; i >= 0; i--) {
+      if (this.marks[i].sample <= readSample) {
+        best = this.marks[i];
+        break;
+      }
+    }
+    if (!best) return {};
+    const delta = readSample - best.sample;
+    const out = {};
+    if (best.pubMs !== undefined) out.pubMs = best.pubMs + (delta * 1000) / this.sampleRate;
+    if (best.pts !== undefined) out.pts = best.pts + delta;
+    return out;
+  }
+  clear() {
+    this.marks = [];
+  }
+}
 
 class WaveyTheatreProcessor extends AudioWorkletProcessor {
   constructor(options) {
@@ -52,7 +181,6 @@ class WaveyTheatreProcessor extends AudioWorkletProcessor {
     this.phase = 0;
     this.port.onmessage = (e) => this.onMsg(e.data);
   }
-
   onMsg(m) {
     if (m.t === 'push') {
       const frames = m.ch[0] ? m.ch[0].length : 0;
@@ -78,7 +206,6 @@ class WaveyTheatreProcessor extends AudioWorkletProcessor {
       if (this.ctl.state === 'idle') this.ctl.state = 'buffering';
     }
   }
-
   process(_inputs, outputs) {
     const out = outputs[0];
     if (!out || out.length === 0) return true;
