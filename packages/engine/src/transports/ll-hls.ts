@@ -586,7 +586,7 @@ export class CustomLlHlsLane implements MediaTransport {
               : Math.max(1, Math.round((s.duration * aTrack.sampleRate) / aTrack.timescale));
           const ptsSamples = Math.round((s.pts * aTrack.sampleRate) / aTrack.timescale);
           audioUnits.push({
-            codec: aTrack.codec === 'aac' ? 'opus' : aTrack.codec,
+            codec: aTrack.codec,
             data: s.data,
             sampleRate: aTrack.sampleRate,
             channels: aTrack.channels,
