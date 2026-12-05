@@ -66,7 +66,7 @@ const DEFAULT_BUFFER_MS: Record<TransportKind, number> = {
   webtransport: 16,
   'webrtc-udp': 22,
   'll-hls': 65,
-  loopback: 14,
+  loopback: 36,
 };
 
 export class WaveyPlayerEngine {
@@ -276,9 +276,9 @@ export class WaveyPlayerEngine {
     this.currentBitrateKbps = this.currentCodec === 'pcm' ? 2304 : 256;
     this.targetMs = DEFAULT_BUFFER_MS.loopback;
     this.activeEdge = {
-      node: opts.edgeNode ?? 'lon-edge-1',
+      node: opts.edgeNode ?? 'gb-lon-1',
       region: opts.edgeRegion ?? 'gb-lon',
-      site: 'London (Studio Loopback)',
+      site: 'Studio Reference Loopback',
       distance_km: 12,
       load: 0.04,
       lanes: {},
@@ -286,12 +286,26 @@ export class WaveyPlayerEngine {
 
     await this.setupAudioPipeline(undefined);
 
+    // Lock sample rate to the actual AudioContext hardware rate so worklet consumption
+    // and producer generation never drift (even on 44.1 kHz Bluetooth headphones).
+    const sampleRate = this.ctx?.sampleRate ?? 48_000;
+    this.currentSampleRate = sampleRate;
+    const frameCount = Math.round(sampleRate / 100); // exact 10 ms epoch at hardware rate
     const reassembler = new Aep1Reassembler();
     const sessionStartNs = BigInt(Date.now()) * 1_000_000n;
-    const frameCount = 480; // 10 ms at 48 kHz
     let epochId = 0n;
     let sampleIndex = 0;
     let blockId = 1;
+
+    // Phase-continuous oscillators (C-infinity smooth, zero clicks on chord transitions)
+    const roots = [110, 130.81, 146.83, 98.0]; // A2, C3, D3, G2
+    let currentRoot = roots[0]!;
+    let phL1 = 0, phL2 = 0.4, phL3 = 0;
+    let phR1 = 0.2, phR2 = 0, phR3 = 0.7;
+    let phShim = 0, phLfo = 0, phKick = 0;
+    let prevBeatIdx = -1;
+    const twoPiOverSr = (2 * Math.PI) / sampleRate;
+
     const synthTransport: MediaTransport = {
       kind: opts.transportLabel ?? 'webtransport',
       isUnreliableUdp: (opts.transportLabel ?? 'webtransport') !== 'll-hls',
@@ -300,32 +314,53 @@ export class WaveyPlayerEngine {
     };
     this.activeTransport = synthTransport;
 
-    // Generate 10 ms AEP1/RQD2 datagrams in real time
-    const emitEpoch = () => {
+    const emitEpoch = (pubMs: number) => {
       const chL = new Float32Array(frameCount);
       const chR = new Float32Array(frameCount);
-      const nowS = sampleIndex / 48_000;
-      const bar = Math.floor(nowS / 2) % 4;
-      const roots = [110, 130.81, 146.83, 98.0]; // A2, C3, D3, G2
-      const root = roots[bar]!;
+      const bar = Math.floor(sampleIndex / (sampleRate * 2)) % roots.length;
+      const targetRoot = roots[bar]!;
 
       for (let i = 0; i < frameCount; i++) {
-        const t = (sampleIndex + i) / 48_000;
-        const beatPhase = (t * 2) % 1; // 120 BPM pulse
-        const kickEnv = Math.exp(-beatPhase * 12);
-        const kick = Math.sin(2 * Math.PI * (46 + 90 * Math.exp(-beatPhase * 28)) * beatPhase) * kickEnv * 0.42;
-        const padL =
-          0.16 * Math.sin(2 * Math.PI * root * t) +
-          0.11 * Math.sin(2 * Math.PI * (root * 1.5) * t + 0.4) +
-          0.08 * Math.sin(2 * Math.PI * (root * 2.005) * t);
-        const padR =
-          0.16 * Math.sin(2 * Math.PI * (root * 1.002) * t + 0.2) +
-          0.11 * Math.sin(2 * Math.PI * (root * 1.498) * t) +
-          0.08 * Math.sin(2 * Math.PI * (root * 2.5) * t + 0.7);
-        const shimmer = 0.04 * Math.sin(2 * Math.PI * (root * 4) * t) * (0.5 + 0.5 * Math.sin(2 * Math.PI * 0.5 * t));
-        chL[i] = Math.tanh(kick + padL + shimmer);
-        chR[i] = Math.tanh(kick + padR - shimmer * 0.7);
+        // Smooth exponential portamento (~35 ms glide) so chord changes never click
+        currentRoot += (targetRoot - currentRoot) * 0.0006;
+
+        const t = (sampleIndex + i) / sampleRate;
+        const beatPos = t * 2; // 120 BPM
+        const beatIdx = Math.floor(beatPos);
+        const beatPhase = beatPos - beatIdx;
+        if (beatIdx !== prevBeatIdx) {
+          prevBeatIdx = beatIdx;
+          phKick = 0;
+        }
+        // Soft attack (2 ms) + smooth decay sub-kick with phase-continuous pitch sweep
+        const attack = beatPhase < 0.004 ? beatPhase / 0.004 : 1;
+        const kickFreq = 46 + 74 * Math.exp(-beatPhase * 26);
+        phKick += twoPiOverSr * kickFreq;
+        const kick = Math.sin(phKick) * attack * Math.exp(-beatPhase * 11) * 0.34;
+
+        phL1 += twoPiOverSr * currentRoot;
+        phL2 += twoPiOverSr * (currentRoot * 1.5);
+        phL3 += twoPiOverSr * (currentRoot * 2.003);
+        phR1 += twoPiOverSr * (currentRoot * 1.0015);
+        phR2 += twoPiOverSr * (currentRoot * 1.4985);
+        phR3 += twoPiOverSr * (currentRoot * 2.5);
+        phShim += twoPiOverSr * (currentRoot * 4);
+        phLfo += twoPiOverSr * 0.35;
+
+        const padL = 0.16 * Math.sin(phL1) + 0.11 * Math.sin(phL2) + 0.07 * Math.sin(phL3);
+        const padR = 0.16 * Math.sin(phR1) + 0.11 * Math.sin(phR2) + 0.07 * Math.sin(phR3);
+        const shimmer = 0.035 * Math.sin(phShim) * (0.5 + 0.5 * Math.sin(phLfo));
+        const startRamp = Math.min(1, (sampleIndex + i) / (sampleRate * 0.025));
+
+        chL[i] = Math.tanh((kick + padL + shimmer) * startRamp);
+        chR[i] = Math.tanh((kick + padR - shimmer * 0.7) * startRamp);
       }
+
+      // Wrap phases periodically to preserve Float64 precision over long sessions
+      const twoPi = 2 * Math.PI;
+      phL1 %= twoPi; phL2 %= twoPi; phL3 %= twoPi;
+      phR1 %= twoPi; phR2 %= twoPi; phR3 %= twoPi;
+      phShim %= twoPi; phLfo %= twoPi; phKick %= twoPi;
 
       const s24 = encodeInterleavedS24Le([chL, chR]);
       const dgram = encodeSourceDatagram({
@@ -335,7 +370,7 @@ export class WaveyPlayerEngine {
           flags: 0,
           sessionId: sessionStartNs.toString(),
           configGeneration: 1,
-          sampleRate: 48_000,
+          sampleRate,
           frameCount,
           epochId,
           ptsSamples: BigInt(sampleIndex),
@@ -368,7 +403,7 @@ export class WaveyPlayerEngine {
               channels: 2,
               frames: ep.frameCount,
               pcmFormat: ep.sampleFormat,
-              publishedMs: Date.now(),
+              publishedMs: pubMs,
               ptsSamples: Number(ep.ptsSamples),
             },
           ],
@@ -377,10 +412,51 @@ export class WaveyPlayerEngine {
       }
     };
 
-    // Prime 2 epochs (20 ms) immediately, then tick every 10 ms
-    emitEpoch();
-    emitEpoch();
-    this.loopbackTimer = setInterval(emitEpoch, 10);
+    // Clock-locked catch-up scheduler anchored to AudioContext.currentTime (or performance.now fallback).
+    // Keeps a steady ~45 ms cushion in the worklet ring buffer so browser timer jitter never underruns.
+    const startWall = performance.now();
+    const startCtx = this.ctx ? this.ctx.currentTime : 0;
+    const leadSamples = Math.round((0.048 * sampleRate)); // 48 ms lead (comfortably above 36 ms target, below 96 ms max)
+
+    const pump = () => {
+      const elapsedSec =
+        this.ctx && this.ctx.state === 'running'
+          ? Math.max(0, this.ctx.currentTime - startCtx)
+          : Math.max(0, (performance.now() - startWall) / 1000);
+      const targetSamples = Math.floor(elapsedSec * sampleRate) + leadSamples;
+      const nowMs = Date.now();
+      let emitted = 0;
+      while (sampleIndex < targetSamples && emitted < 8) {
+        emitEpoch(nowMs);
+        emitted++;
+      }
+    };
+
+    pump();
+    this.loopbackTimer = setInterval(pump, 10);
+  }
+
+  /** Seamlessly updates active loopback transport/edge metadata & target buffer without stopping playback. */
+  setLoopbackMeta(opts: { transportLabel?: TransportKind; edgeNode?: string; edgeRegion?: string }): void {
+    if (!this.loopbackTimer) return;
+    if (opts.transportLabel && this.activeTransport) {
+      this.activeTransport = {
+        ...this.activeTransport,
+        kind: opts.transportLabel,
+        isUnreliableUdp: opts.transportLabel !== 'll-hls',
+      };
+      this.targetMs = opts.transportLabel === 'll-hls' ? 65 : opts.transportLabel === 'webrtc-udp' ? 40 : 36;
+      const targetFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
+      const slackFrames = Math.max(targetFrames, Math.round((45 * this.currentSampleRate) / 1000));
+      this.worklet?.port.postMessage({ t: 'target', target: targetFrames, slack: slackFrames });
+    }
+    if ((opts.edgeNode || opts.edgeRegion) && this.activeEdge) {
+      this.activeEdge = {
+        ...this.activeEdge,
+        ...(opts.edgeNode ? { node: opts.edgeNode } : {}),
+        ...(opts.edgeRegion ? { region: opts.edgeRegion } : {}),
+      };
+    }
   }
 
   stop(): void {

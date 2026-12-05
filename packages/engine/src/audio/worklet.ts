@@ -96,6 +96,8 @@ class PlayoutController {
     this.droppedFrames = 0;
     this.playedFrames = 0;
     this.firstAudioAt = -1;
+    this.fadeInLeft = 0;
+    this.fadeInTotal = 64;
   }
   render(ring, outputs, frames) {
     if (this.state === 'idle') {
@@ -108,20 +110,32 @@ class PlayoutController {
         return;
       }
       this.state = 'playing';
+      if (this.underruns > 0) this.fadeInLeft = this.fadeInTotal;
       if (this.firstAudioAt < 0) this.firstAudioAt = ring.readTotal;
     }
     const maxAllowed = this.target + this.slack;
     if (ring.size > maxAllowed) {
       this.droppedFrames += ring.skip(ring.size - this.target);
+      this.fadeInLeft = Math.max(this.fadeInLeft, 32);
     }
     const got = ring.read(outputs, frames);
     this.playedFrames += got;
+    if (this.fadeInLeft > 0 && got > 0) {
+      const total = this.fadeInTotal;
+      const done = total - this.fadeInLeft;
+      const count = Math.min(got, this.fadeInLeft);
+      for (let i = 0; i < count; i++) {
+        const ramp = 0.5 - 0.5 * Math.cos((Math.PI * (done + i + 1)) / total);
+        for (let c = 0; c < outputs.length; c++) outputs[c][i] *= ramp;
+      }
+      this.fadeInLeft -= count;
+    }
     if (got < frames) {
       this.underruns += 1;
       for (let c = 0; c < outputs.length; c++) {
         const ch = outputs[c];
         const last = got > 0 ? ch[got - 1] : 0;
-        const fade = Math.min(16, frames - got);
+        const fade = Math.min(32, frames - got);
         for (let i = 0; i < fade; i++) ch[got + i] = last * (1 - (i + 1) / (fade + 1));
         ch.fill(0, got + fade);
       }
