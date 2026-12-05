@@ -188,6 +188,21 @@ export class WebRtcUdpLane implements MediaTransport {
           publishedMs: wsk2.publishedMs,
           fallbackPtsSamples: Number(wsk2.seq * 48n),
         });
+      } else if (wsk2.payload.byteLength >= 6 && wsk2.payload.byteLength % 6 === 0) {
+        // Raw interleaved 24-bit S24LE stereo PCM (6 bytes per sample frame)
+        const pcmFrames = wsk2.payload.byteLength / 6;
+        units = [
+          {
+            codec: 'pcm',
+            data: wsk2.payload,
+            sampleRate: 48_000,
+            channels: 2,
+            frames: pcmFrames,
+            pcmFormat: 2, // AudioSampleFormat.S24Le
+            publishedMs: wsk2.publishedMs,
+            ptsSamples: Number(wsk2.seq * BigInt(pcmFrames)),
+          },
+        ];
       }
       if (units.length > 0) {
         this.gotMedia = true;

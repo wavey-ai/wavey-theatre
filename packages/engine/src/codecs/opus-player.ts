@@ -99,7 +99,7 @@ export class WaveyAudioDecoder {
       throw new Error(`No decoder available for ${this.opts.codec} (provide opusWasm or a browser with WebCodecs AudioDecoder)`);
     }
 
-    const codecStr = this.opts.codec === 'flac' ? 'flac' : 'opus';
+    const codecStr = this.opts.codec === 'flac' ? 'flac' : this.opts.codec === 'aac' ? 'mp4a.40.2' : 'opus';
     const config: AudioDecoderConfig = {
       codec: codecStr,
       sampleRate: this.opts.sampleRate,

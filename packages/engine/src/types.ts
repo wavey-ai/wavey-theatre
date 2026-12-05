@@ -4,7 +4,7 @@ export type TransportKind = 'webtransport' | 'webrtc-udp' | 'll-hls' | 'loopback
 
 export type TransportPreference = 'auto' | 'webtransport' | 'webrtc-udp' | 'll-hls';
 
-export type CodecKind = 'opus-custom' | 'opus' | 'flac' | 'pcm';
+export type CodecKind = 'opus-custom' | 'opus' | 'flac' | 'pcm' | 'aac';
 
 export type PlayerState = 'idle' | 'connecting' | 'buffering' | 'playing' | 'moving' | 'stopped' | 'failed';
 
