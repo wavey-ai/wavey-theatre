@@ -43,6 +43,8 @@ export class WebRtcUdpLane implements MediaTransport {
   private lastArrival: number | undefined;
   private lastDatagramAt = 0;
   private lastEpochId: bigint | null = null;
+  private wsk2NextSeq: bigint | null = null;
+  private wsk2Reorder = new Map<bigint, { units: EncodedAudioUnit[]; bytes: number; arrivedAt: number }>();
   private timers: ReturnType<typeof setInterval>[] = [];
 
   constructor(cfg: WebRtcUdpConfig) {
@@ -135,6 +137,9 @@ export class WebRtcUdpLane implements MediaTransport {
         if (!this.gotMedia) this.sendSubscribe();
       }, 400),
       setInterval(() => {
+        this.drainWsk2Reorder(true);
+      }, 6),
+      setInterval(() => {
         const idle = this.now() - this.lastDatagramAt;
         if (idle > (this.cfg.idleFailMs ?? 3500)) {
           this.fail(`WebRTC UDP idle for ${Math.round(idle)} ms`);
@@ -186,17 +191,22 @@ export class WebRtcUdpLane implements MediaTransport {
       }
       if (units.length > 0) {
         this.gotMedia = true;
-        if (this.lastEpochId !== null && wsk2.seq > this.lastEpochId + 1n) {
-          const gap = Math.min(8, Number(wsk2.seq - this.lastEpochId - 1n));
-          if (gap > 0) this.cfg.sink.onLoss(gap);
-        }
-        if (this.lastEpochId === null || wsk2.seq > this.lastEpochId) {
-          this.lastEpochId = wsk2.seq;
-        }
         const t = this.now();
         if (this.lastArrival !== undefined) this.cfg.sink.onArrivalGap(t - this.lastArrival);
         this.lastArrival = t;
-        this.cfg.sink.onUnits(units, { bytes: bytes.byteLength });
+
+        if (this.wsk2NextSeq === null) {
+          this.wsk2NextSeq = wsk2.seq;
+        } else if (wsk2.seq < this.wsk2NextSeq) {
+          // Late or duplicate packet behind playout sequence cursor: drop cleanly without glitching audio
+          return;
+        } else if (wsk2.seq > this.wsk2NextSeq + 100n) {
+          // Large stream discontinuity / reconnect jump: snap cleanly to new sequence head
+          this.wsk2Reorder.clear();
+          this.wsk2NextSeq = wsk2.seq;
+        }
+        this.wsk2Reorder.set(wsk2.seq, { units, bytes: bytes.byteLength, arrivedAt: t });
+        this.drainWsk2Reorder(false);
       }
       return;
     }
@@ -264,6 +274,50 @@ export class WebRtcUdpLane implements MediaTransport {
       bytes: bytes.byteLength,
       raptorqRepairs: this.reassembler.stats.raptorqRepairs,
     });
+  }
+
+  private drainWsk2Reorder(allowTimeoutSkip: boolean): void {
+    if (this.stopped || this.wsk2NextSeq === null || this.wsk2Reorder.size === 0) return;
+
+    const batchUnits: EncodedAudioUnit[] = [];
+    let batchBytes = 0;
+    const now = this.now();
+
+    for (let guard = 0; guard < 128; guard++) {
+      const next = this.wsk2Reorder.get(this.wsk2NextSeq);
+      if (next) {
+        this.wsk2Reorder.delete(this.wsk2NextSeq);
+        for (const u of next.units) batchUnits.push(u);
+        batchBytes += next.bytes;
+        this.wsk2NextSeq += 1n;
+        continue;
+      }
+
+      if (this.wsk2Reorder.size === 0) break;
+
+      // Check if we have waited long enough (14 ms) or buffered >= 20 future packets for the missing seq
+      let oldestArrived = Infinity;
+      let minPresent: bigint | null = null;
+      for (const [seq, item] of this.wsk2Reorder) {
+        if (item.arrivedAt < oldestArrived) oldestArrived = item.arrivedAt;
+        if (minPresent === null || seq < minPresent) minPresent = seq;
+      }
+      const overdue = allowTimeoutSkip && now - oldestArrived >= 14;
+      const tooFarAhead = minPresent !== null && minPresent - this.wsk2NextSeq >= 20n;
+      if (!overdue && !tooFarAhead) break;
+
+      // Flush collected contiguous units before emitting PLC loss for the missing sequence
+      if (batchUnits.length > 0) {
+        this.cfg.sink.onUnits(batchUnits.splice(0, batchUnits.length), { bytes: batchBytes });
+        batchBytes = 0;
+      }
+      this.cfg.sink.onLoss(1);
+      this.wsk2NextSeq += 1n;
+    }
+
+    if (batchUnits.length > 0) {
+      this.cfg.sink.onUnits(batchUnits, { bytes: batchBytes });
+    }
   }
 
   private fail(message: string): void {

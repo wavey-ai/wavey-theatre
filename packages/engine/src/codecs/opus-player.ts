@@ -30,12 +30,24 @@ export interface OpusWasmModule {
   };
 }
 
+export interface FlacWasmDecoderInstance {
+  decodeInterleavedI32(packet: Uint8Array): Int32Array;
+  free?(): void;
+}
+
+export interface FlacWasmModule {
+  WasmFlacFrameDecoder: {
+    new (sampleRate: number, channels: number, bitsPerSample: number, frameSize: number): FlacWasmDecoderInstance;
+  };
+}
+
 export interface OpusPlayerOptions {
   codec: CodecKind;
   sampleRate: number;
   channels: 1 | 2;
   frameSamples: number;
   opusWasm?: OpusWasmModule;
+  flacWasm?: FlacWasmModule;
   /** Optional streaming callback invoked directly from WebCodecs AudioDecoder output (avoids per-frame flush stalls). */
   onDecoded?: (frame: DecodedPcmFrame) => void;
 }
@@ -43,6 +55,7 @@ export interface OpusPlayerOptions {
 export class WaveyAudioDecoder {
   private readonly opts: OpusPlayerOptions;
   private wasmDec: OpusWasmDecoderInstance | undefined;
+  private flacWasmDec: FlacWasmDecoderInstance | undefined;
   private webCodecsDec: AudioDecoder | undefined;
   private pendingFrames: DecodedPcmFrame[] = [];
   private metaQueue: { publishedMs?: number; ptsSamples?: number }[] = [];
@@ -55,8 +68,18 @@ export class WaveyAudioDecoder {
   }
 
   /** Initializes the lowest-latency decoder backend available for this codec. */
-  async init(): Promise<'pcm' | 'opus-wasm-custom' | 'opus-wasm' | 'webcodecs'> {
+  async init(): Promise<'pcm' | 'opus-wasm-custom' | 'opus-wasm' | 'flac-wasm' | 'webcodecs'> {
     if (this.opts.codec === 'pcm') return 'pcm';
+
+    if (this.opts.codec === 'flac' && this.opts.flacWasm?.WasmFlacFrameDecoder) {
+      this.flacWasmDec = new this.opts.flacWasm.WasmFlacFrameDecoder(
+        this.opts.sampleRate,
+        this.opts.channels,
+        24,
+        this.opts.frameSamples,
+      );
+      return 'flac-wasm';
+    }
 
     if (this.opts.codec === 'opus-custom') {
       if (!this.opts.opusWasm?.Decoder.newCustom) {
@@ -124,8 +147,8 @@ export class WaveyAudioDecoder {
     return 'webcodecs';
   }
 
-  /** Decodes one encoded unit into planar Float32 audio frames. */
-  async decode(unit: EncodedAudioUnit): Promise<DecodedPcmFrame[]> {
+  /** Fast synchronous decode path for WASM (FLAC / Opus 1ms) & PCM — zero per-frame Promise overhead. Returns null for async WebCodecs. */
+  decodeSync(unit: EncodedAudioUnit): DecodedPcmFrame[] | null {
     if (unit.codec === 'pcm') {
       const pcm = decodeInterleavedPcm(unit.data, unit.channels, unit.pcmFormat ?? AudioSampleFormat.S24Le);
       this.rememberTail(pcm);
@@ -138,6 +161,29 @@ export class WaveyAudioDecoder {
           ...(unit.ptsSamples !== undefined ? { ptsSamples: unit.ptsSamples } : {}),
         },
       ];
+    }
+
+    if (this.flacWasmDec) {
+      try {
+        const i32 = this.flacWasmDec.decodeInterleavedI32(unit.data);
+        const samplesPerCh = Math.floor(i32.length / unit.channels);
+        if (samplesPerCh > 0) {
+          const planar = deinterleaveInt24InI32(i32, unit.channels, samplesPerCh);
+          this.rememberTail(planar);
+          return [
+            {
+              channels: planar,
+              sampleRate: unit.sampleRate,
+              frames: samplesPerCh,
+              ...(unit.publishedMs !== undefined ? { publishedMs: unit.publishedMs } : {}),
+              ...(unit.ptsSamples !== undefined ? { ptsSamples: unit.ptsSamples } : {}),
+            },
+          ];
+        }
+      } catch {
+        // Malformed/truncated frame over unreliable UDP: smoothly conceal without poisoning decoder state
+      }
+      return [this.conceal(unit.frames)];
     }
 
     if (this.wasmDec) {
@@ -164,6 +210,18 @@ export class WaveyAudioDecoder {
         },
       ];
     }
+
+    if (this.webCodecsDec && typeof EncodedAudioChunk !== 'undefined') {
+      return null;
+    }
+
+    return [this.conceal(unit.frames)];
+  }
+
+  /** Decodes one encoded unit into planar Float32 audio frames. */
+  async decode(unit: EncodedAudioUnit): Promise<DecodedPcmFrame[]> {
+    const sync = this.decodeSync(unit);
+    if (sync !== null) return sync;
 
     if (this.webCodecsDec && typeof EncodedAudioChunk !== 'undefined') {
       if (this.webCodecsDec.state !== 'configured') return [];
@@ -224,6 +282,8 @@ export class WaveyAudioDecoder {
   close(): void {
     this.wasmDec?.free?.();
     this.wasmDec = undefined;
+    this.flacWasmDec?.free?.();
+    this.flacWasmDec = undefined;
     try {
       this.webCodecsDec?.close();
     } catch {
@@ -307,6 +367,17 @@ function deinterleaveFloat32(interleaved: Float32Array, channels: 1 | 2, frames:
   for (let i = 0; i < frames; i++) {
     for (let c = 0; c < channels; c++) {
       out[c]![i] = interleaved[i * channels + c] ?? 0;
+    }
+  }
+  return out;
+}
+
+function deinterleaveInt24InI32(interleaved: Int32Array, channels: 1 | 2, frames: number): Float32Array[] {
+  const out = Array.from({ length: channels }, () => new Float32Array(frames));
+  const scale = 1 / 8_388_608;
+  for (let i = 0; i < frames; i++) {
+    for (let c = 0; c < channels; c++) {
+      out[c]![i] = (interleaved[i * channels + c] ?? 0) * scale;
     }
   }
   return out;

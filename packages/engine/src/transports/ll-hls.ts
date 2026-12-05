@@ -411,7 +411,8 @@ export class CustomLlHlsLane implements MediaTransport {
 
   private async tailLoop(partTargetS = 0.001): Promise<void> {
     let after: number | null = this.tailSeq;
-    const partsPerBatch = this.cfg.tailParts ?? (partTargetS <= 0.005 ? 20 : 1);
+    const isMicroPart = partTargetS <= 0.005;
+    let partsPerBatch = this.cfg.tailParts ?? (isMicroPart ? 45 : 1);
     let retries = 0;
     const maxRetries = this.cfg.maxRetries ?? 4;
 
@@ -422,6 +423,7 @@ export class CustomLlHlsLane implements MediaTransport {
           after = null;
         }
         const tReq = Date.now();
+        const tPerf = this.now();
         const url = buildNeedletailTailUrl(this.mediaPlaylistUrl, after, partsPerBatch);
         const res = await this.fetchFn(url, { signal: this.abort.signal });
         if (res.status === 410 || res.status === 429) {
@@ -448,6 +450,12 @@ export class CustomLlHlsLane implements MediaTransport {
             : tReq - batchMs;
 
         const bytes = new Uint8Array(await res.arrayBuffer());
+        const elapsedMs = this.now() - tPerf;
+        // Dynamically grow /tail micro-part batch modestly (capped at 65 ms) so serial HTTP/2
+        // fetches outpace RTT without inflating server-side hold gaps into huge burst stalls.
+        if (isMicroPart && this.cfg.tailParts === undefined && elapsedMs > batchMs * 1.25 && partsPerBatch < 65) {
+          partsPerBatch = Math.min(65, partsPerBatch + 10);
+        }
         this.emitMediaBytes(bytes, 0, publishedMs);
         if (seqEnd !== null && Number.isFinite(seqEnd)) {
           after = seqEnd;
