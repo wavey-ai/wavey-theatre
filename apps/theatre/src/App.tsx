@@ -125,11 +125,14 @@ export function App() {
   const videoCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const phaseRef = useRef(0);
+  const latencyWindowRef = useRef<{ at: number; ms: number }[]>([]);
+  const lastLatencyUiAtRef = useRef(0);
 
   const [view, setView] = useState<TheatreView>(initialParams.get('view') === 'signal' ? 'signal' : 'stage');
   const [transport, setTransport] = useState<TransportPreference>('auto');
   const [state, setState] = useState<PlayerState>('idle');
   const [telemetry, setTelemetry] = useState<SignalPathTelemetry | null>(null);
+  const [latency4s, setLatency4s] = useState<{ avg: number; min: number; max: number } | null>(null);
   const [meter, setMeter] = useState<AudioMeterFrame | null>(null);
   const [apiUrl, setApiUrl] = useState('https://api.wavey.io');
   const [edgeRouterUrl] = useState(boot?.edgeRouterUrl ?? 'https://edge.wavey.io');
@@ -151,8 +154,40 @@ export function App() {
     if (videoCanvasRef.current) engine.setVideoCanvas(videoCanvasRef.current);
     (window as unknown as { __waveyEngine?: WaveyPlayerEngine }).__waveyEngine = engine;
     const unsub = engine.on({
-      state: (s) => setState(s),
-      telemetry: (t) => setTelemetry(t),
+      state: (s) => {
+        setState(s);
+        if (s === 'idle' || s === 'stopped' || s === 'failed') {
+          latencyWindowRef.current = [];
+          setLatency4s(null);
+        }
+      },
+      telemetry: (t) => {
+        setTelemetry(t);
+        if (t.latencyMs !== null && t.latencyMs !== undefined) {
+          const now = Date.now();
+          const win = latencyWindowRef.current;
+          win.push({ at: now, ms: t.latencyMs });
+          const cutoff = now - 4000;
+          while (win.length > 0 && win[0]!.at < cutoff) win.shift();
+          // Update the displayed 4s average at a calm 2 Hz cadence so it's always easy to read
+          if (now - lastLatencyUiAtRef.current >= 500 || win.length === 1) {
+            lastLatencyUiAtRef.current = now;
+            let sum = 0;
+            let min = Infinity;
+            let max = -Infinity;
+            for (const s of win) {
+              sum += s.ms;
+              if (s.ms < min) min = s.ms;
+              if (s.ms > max) max = s.ms;
+            }
+            setLatency4s({
+              avg: Math.round(sum / win.length),
+              min: Math.round(min),
+              max: Math.round(max),
+            });
+          }
+        }
+      },
       meter: (m) => {
         setMeter(m);
         phaseRef.current += 0.045;
@@ -500,7 +535,7 @@ export function App() {
               <span className="format-whisper num">
                 {telemetry
                   ? `${activeTransportTag} · ${telemetry.codec.toUpperCase()} · ${telemetry.sampleRate / 1000} kHz${
-                      telemetry.latencyMs !== null ? ` · ${telemetry.latencyMs} ms` : ''
+                      latency4s ? ` · ${latency4s.avg} ms` : telemetry.latencyMs !== null ? ` · ${telemetry.latencyMs} ms` : ''
                     }`
                   : `${activeTransportTag} · 48 kHz`}
               </span>
@@ -529,10 +564,19 @@ export function App() {
               <div className="ops-panel-body">
                 <div className="ops-metrics">
                   <div className="ops-tile">
-                    <div className="k">Glass-to-Ear</div>
+                    <div className="k">Glass-to-Ear (4s avg)</div>
                     <div className="v accent num">
-                      {telemetry?.latencyMs !== null && telemetry?.latencyMs !== undefined ? `${telemetry.latencyMs} ms` : '—'}
+                      {latency4s
+                        ? `${latency4s.avg} ms`
+                        : telemetry?.latencyMs !== null && telemetry?.latencyMs !== undefined
+                          ? `${telemetry.latencyMs} ms`
+                          : '—'}
                     </div>
+                    {latency4s && (
+                      <div className="sub num">
+                        {latency4s.min}–{latency4s.max} ms
+                      </div>
+                    )}
                   </div>
                   <div className="ops-tile">
                     <div className="k">Buffer</div>
