@@ -536,7 +536,7 @@ export function App() {
     <div className="theatre-root">
       <header className="theatre-header">
         <div className="theatre-brand">
-          <h1 className="wavey-wordmark">WAVEY</h1>
+          <a className="wavey-wordmark" href="/disco">WAVEY</a>
           {displayTitle && (
             <div className="programme-crumb">
               <span className="sep">/</span>
@@ -568,6 +568,9 @@ export function App() {
               {activeEdgeDisplay.rttMs !== null && activeEdgeDisplay.rttMs !== undefined ? ` · ${activeEdgeDisplay.rttMs}ms` : ''}
             </span>
           )}
+          <a className="icon-pill" href="/disco">
+            Disco
+          </a>
           <button
             className={`icon-pill ${view === 'signal' ? 'active' : ''}`}
             onClick={() => setView((v) => (v === 'stage' ? 'signal' : 'stage'))}
