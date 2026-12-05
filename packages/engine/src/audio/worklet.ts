@@ -72,6 +72,35 @@ class PlanarRing {
     this.readTotal += n;
     return n;
   }
+  readResampled(outputs, frames, rate, fracRef) {
+    // Smooth linear-interpolated micro-time-scaling (e.g. 0.90x to build WiFi jitter cushion without clicks,
+    // or 1.04x to gently absorb catch-up bursts without hard-skipping).
+    let frac = fracRef.v;
+    let outIdx = 0;
+    const cap = this.capacity;
+    while (outIdx < frames && this.size >= 2) {
+      const idx0 = this.readPos;
+      const idx1 = idx0 + 1 < cap ? idx0 + 1 : 0;
+      const w1 = frac;
+      const w0 = 1 - w1;
+      for (let c = 0; c < outputs.length; c++) {
+        const src = this.buffers[c < this.channels ? c : 0];
+        outputs[c][outIdx] = src[idx0] * w0 + src[idx1] * w1;
+      }
+      outIdx++;
+      frac += rate;
+      if (frac >= 1) {
+        const adv = Math.floor(frac);
+        frac -= adv;
+        const step = adv < this.size ? adv : this.size;
+        this.readPos = (this.readPos + step) % cap;
+        this.size -= step;
+        this.readTotal += step;
+      }
+    }
+    fracRef.v = frac;
+    return outIdx;
+  }
   skip(frames) {
     const n = frames < this.size ? frames : this.size;
     if (n <= 0) return 0;
@@ -98,6 +127,7 @@ class PlayoutController {
     this.firstAudioAt = -1;
     this.fadeInLeft = 0;
     this.fadeInTotal = 64;
+    this.fracRef = { v: 0 };
   }
   render(ring, outputs, frames) {
     if (this.state === 'idle') {
@@ -110,15 +140,31 @@ class PlayoutController {
         return;
       }
       this.state = 'playing';
+      this.fracRef.v = 0;
       if (this.underruns > 0) this.fadeInLeft = this.fadeInTotal;
       if (this.firstAudioAt < 0) this.firstAudioAt = ring.readTotal;
     }
     const maxAllowed = this.target + this.slack;
-    if (ring.size > maxAllowed) {
+    // Only hard-skip on huge runaway backlog (> target + slack + 250ms); moderate bursts glide back via 1.04x catch-up.
+    const hardLimit = maxAllowed + 12000;
+    if (ring.size > hardLimit) {
       this.droppedFrames += ring.skip(ring.size - this.target);
+      this.fracRef.v = 0;
       this.fadeInLeft = Math.max(this.fadeInLeft, 32);
     }
-    const got = ring.read(outputs, frames);
+    let got;
+    const deficit = this.target - ring.size;
+    if (deficit > 960 && ring.size >= frames + 4) {
+      // Proactive cushion growth: gently time-scale at 0.92x (or 0.96x for small deficit) to build jitter headroom with zero clicks.
+      const rate = deficit > 2400 ? 0.90 : 0.95;
+      got = ring.readResampled(outputs, frames, rate, this.fracRef);
+    } else if (ring.size > maxAllowed && ring.size >= frames + 8) {
+      // Smoothly glide down transient burst backlog at 1.04x without hard-chopping audio.
+      got = ring.readResampled(outputs, frames, 1.04, this.fracRef);
+    } else {
+      this.fracRef.v = 0;
+      got = ring.read(outputs, frames);
+    }
     this.playedFrames += got;
     if (this.fadeInLeft > 0 && got > 0) {
       const total = this.fadeInTotal;
@@ -154,7 +200,7 @@ class TimeMarks {
     if (pubMs !== undefined) entry.pubMs = pubMs;
     if (pts !== undefined) entry.pts = pts;
     this.marks.push(entry);
-    if (this.marks.length > 64) this.marks.shift();
+    if (this.marks.length > 512) this.marks.shift();
   }
   lookup(readSample) {
     let best = null;

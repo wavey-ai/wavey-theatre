@@ -12,7 +12,7 @@ import {
   encodeSourceDatagram,
   type FecDecoder,
 } from './aep1';
-import { encodeInterleavedS24Le, WaveyAudioDecoder, type OpusWasmModule } from './codecs/opus-player';
+import { encodeInterleavedS24Le, WaveyAudioDecoder, type FlacWasmModule, type OpusWasmModule } from './codecs/opus-player';
 import { buildWorkletSource, WORKLET_PROCESSOR_NAME, type WorkletStatsMessage } from './audio/worklet';
 import type { AbrConfig } from './abr';
 import { CustomLlHlsLane } from './transports/ll-hls';
@@ -46,6 +46,8 @@ export interface ConnectConfig {
   edges?: string[];
   /** Optional SoundKit Opus WASM module (required for 1 ms Opus Custom). */
   opusWasm?: OpusWasmModule;
+  /** Optional SoundKit FLAC WASM module (stateless cross-browser 24-bit FLAC decoding). */
+  flacWasm?: FlacWasmModule;
   /** Optional RaptorQ FEC decoder for UDP repair datagrams. */
   fec?: () => FecDecoder;
   /** Target playout buffer override (ms). Defaults: 16ms WT, 22ms WebRTC-UDP, 65ms LL-HLS. */
@@ -63,9 +65,9 @@ export interface EngineListeners {
 }
 
 const DEFAULT_BUFFER_MS: Record<TransportKind, number> = {
-  webtransport: 16,
-  'webrtc-udp': 22,
-  'll-hls': 65,
+  webtransport: 28,
+  'webrtc-udp': 45,
+  'll-hls': 85,
   loopback: 36,
 };
 
@@ -86,12 +88,19 @@ export class WaveyPlayerEngine {
   private volume = 1;
   private jitterMs = 0;
   private lastGapMs = 0;
+  private peakGapMs = 0;
+  private peakGapAt = 0;
   private lostUnits = 0;
   private raptorqRepairs = 0;
   private bytesWindow = 0;
   private bytesWindowAt = Date.now();
   private kbpsIn = 0;
   private targetMs = 16;
+  private lastUnderruns = 0;
+  private pushBatchCh: Float32Array[][] = [];
+  private pushBatchFrames = 0;
+  private pushBatchPubMs: number | undefined;
+  private pushBatchPts: number | undefined;
   private currentCodec: CodecKind = 'pcm';
   private currentSampleRate = 48_000;
   private currentChannels: 1 | 2 = 2;
@@ -139,6 +148,7 @@ export class WaveyPlayerEngine {
       tailParts?: number;
       abr?: AbrConfig;
       opusWasm?: OpusWasmModule;
+      flacWasm?: FlacWasmModule;
       fetchImpl?: typeof fetch;
       canvas?: HTMLCanvasElement | null;
       edgeNode?: string;
@@ -163,7 +173,7 @@ export class WaveyPlayerEngine {
       lanes: { hls: { url: playlistUrl } },
     };
 
-    await this.setupAudioPipeline(opts.opusWasm);
+    await this.setupAudioPipeline(opts.opusWasm, opts.flacWasm);
     this.ensureVideoPlayer();
     const lane = new CustomLlHlsLane({
       url: playlistUrl,
@@ -193,6 +203,7 @@ export class WaveyPlayerEngine {
       channels?: 1 | 2;
       frameUs?: number;
       opusWasm?: OpusWasmModule;
+      flacWasm?: FlacWasmModule;
       fetchImpl?: typeof fetch;
       RTCPeerConnectionCtor?: typeof RTCPeerConnection;
       canvas?: HTMLCanvasElement | null;
@@ -218,7 +229,7 @@ export class WaveyPlayerEngine {
       lanes: { rtc: { url: whepUrl } },
     };
 
-    await this.setupAudioPipeline(opts.opusWasm);
+    await this.setupAudioPipeline(opts.opusWasm, opts.flacWasm);
     this.ensureVideoPlayer();
     const lane = new WebRtcUdpLane({
       url: whepUrl,
@@ -277,7 +288,7 @@ export class WaveyPlayerEngine {
     this.currentFrameUs = json.stream.frame_us;
     this.currentBitrateKbps = Math.round(json.stream.bitrate / 1000);
 
-    await this.setupAudioPipeline(cfg.opusWasm);
+    await this.setupAudioPipeline(cfg.opusWasm, cfg.flacWasm);
     await this.connectBestEdge(json.edges, cfg);
     return json;
   }
@@ -491,6 +502,15 @@ export class WaveyPlayerEngine {
     this.videoPlayer?.stop();
     this.videoPlayer = undefined;
     this.lastAudioPtsSamples = null;
+    this.lastUnderruns = 0;
+    this.jitterMs = 0;
+    this.lastGapMs = 0;
+    this.peakGapMs = 0;
+    this.peakGapAt = 0;
+    this.pushBatchCh = [];
+    this.pushBatchFrames = 0;
+    this.pushBatchPubMs = undefined;
+    this.pushBatchPts = undefined;
     this.decoder?.close();
     this.decoder = undefined;
     try {
@@ -506,7 +526,7 @@ export class WaveyPlayerEngine {
     if (this.state !== 'idle') this.setState('stopped');
   }
 
-  private async setupAudioPipeline(opusWasm?: OpusWasmModule): Promise<void> {
+  private async setupAudioPipeline(opusWasm?: OpusWasmModule, flacWasm?: FlacWasmModule): Promise<void> {
     const frameSamples = Math.max(48, Math.round((this.currentFrameUs * this.currentSampleRate) / 1_000_000));
     this.decoder = new WaveyAudioDecoder({
       codec: this.currentCodec,
@@ -514,14 +534,8 @@ export class WaveyPlayerEngine {
       channels: this.currentChannels,
       frameSamples,
       ...(opusWasm ? { opusWasm } : {}),
-      onDecoded: (f) => {
-        this.worklet?.port.postMessage({
-          t: 'push',
-          ch: f.channels,
-          ...(f.publishedMs !== undefined ? { pub: f.publishedMs } : {}),
-          ...(f.ptsSamples !== undefined ? { pts: f.ptsSamples } : {}),
-        });
-      },
+      ...(flacWasm ? { flacWasm } : {}),
+      onDecoded: (f) => this.enqueueDecodedFrame(f.channels, f.publishedMs, f.ptsSamples),
     });
     await this.decoder.init();
 
@@ -543,6 +557,7 @@ export class WaveyPlayerEngine {
     }
 
     const targetFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
+    const slackFrames = Math.max(targetFrames * 2, Math.round((90 * this.currentSampleRate) / 1000));
     const node = new AudioWorkletNode(ctx, WORKLET_PROCESSOR_NAME, {
       numberOfInputs: 0,
       numberOfOutputs: 1,
@@ -551,7 +566,7 @@ export class WaveyPlayerEngine {
         channels: this.currentChannels,
         capacityFrames: this.currentSampleRate * 2,
         targetFrames,
-        slackFrames: Math.max(targetFrames, Math.round((30 * this.currentSampleRate) / 1000)),
+        slackFrames,
         volume: this.volume,
       },
     });
@@ -615,12 +630,17 @@ export class WaveyPlayerEngine {
         this.handleVideoUnits(units, meta),
       onLoss: (lost: number) => {
         this.lostUnits += lost;
+        if (this.decoder) {
+          const frameSamples = Math.max(48, Math.round((this.currentFrameUs * this.currentSampleRate) / 1_000_000));
+          const count = Math.min(8, Math.max(1, lost));
+          for (let i = 0; i < count; i++) {
+            const concealed = this.decoder.conceal(frameSamples);
+            this.enqueueDecodedFrame(concealed.channels, undefined, undefined);
+          }
+          this.flushDecodedBatch();
+        }
       },
-      onArrivalGap: (gapMs: number) => {
-        const diff = Math.abs(gapMs - this.lastGapMs);
-        this.lastGapMs = gapMs;
-        this.jitterMs = this.jitterMs * 0.85 + diff * 0.15;
-      },
+      onArrivalGap: (gapMs: number) => this.handleArrivalGap(gapMs),
       onAbrSwitch: (info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }) => {
         this.currentBitrateKbps = Math.round(info.toBandwidth / 1000);
         this.listeners.abrSwitch?.(info);
@@ -652,11 +672,7 @@ export class WaveyPlayerEngine {
           this.worklet?.port.postMessage({ t: 'push', ch: concealed.channels });
         }
       },
-      onArrivalGap: (gapMs: number) => {
-        const diff = Math.abs(gapMs - this.lastGapMs);
-        this.lastGapMs = gapMs;
-        this.jitterMs = this.jitterMs * 0.85 + diff * 0.15;
-      },
+      onArrivalGap: (gapMs: number) => this.handleArrivalGap(gapMs),
       onAbrSwitch: (info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }) => {
         this.currentBitrateKbps = Math.round(info.toBandwidth / 1000);
         this.listeners.abrSwitch?.(info);
@@ -713,6 +729,81 @@ export class WaveyPlayerEngine {
     return null;
   }
 
+  private enqueueDecodedFrame(channels: Float32Array[], pubMs?: number, ptsSamples?: number): void {
+    const frames = channels[0]?.length ?? 0;
+    if (frames <= 0) return;
+    if (this.pushBatchFrames === 0) {
+      this.pushBatchPubMs = pubMs;
+      this.pushBatchPts = ptsSamples;
+    }
+    this.pushBatchCh.push(channels);
+    this.pushBatchFrames += frames;
+    // Coalesce micro-epochs (e.g. 48-sample 1 ms frames) into >= 192-sample (4 ms) chunks
+    // to cut AudioWorklet postMessage overhead by 4x without adding perceptible latency.
+    if (this.pushBatchFrames >= 192) {
+      this.flushDecodedBatch();
+    }
+  }
+
+  private flushDecodedBatch(): void {
+    if (this.pushBatchFrames === 0 || !this.worklet) {
+      this.pushBatchCh = [];
+      this.pushBatchFrames = 0;
+      return;
+    }
+    const chCount = this.pushBatchCh[0]?.length ?? this.currentChannels;
+    let outCh: Float32Array[];
+    if (this.pushBatchCh.length === 1) {
+      outCh = this.pushBatchCh[0]!;
+    } else {
+      outCh = Array.from({ length: chCount }, () => new Float32Array(this.pushBatchFrames));
+      let off = 0;
+      for (const chunk of this.pushBatchCh) {
+        const len = chunk[0]?.length ?? 0;
+        for (let c = 0; c < chCount; c++) {
+          outCh[c]!.set(chunk[c] ?? chunk[0]!, off);
+        }
+        off += len;
+      }
+    }
+    this.worklet.port.postMessage({
+      t: 'push',
+      ch: outCh,
+      ...(this.pushBatchPubMs !== undefined ? { pub: this.pushBatchPubMs } : {}),
+      ...(this.pushBatchPts !== undefined ? { pts: this.pushBatchPts } : {}),
+    });
+    this.pushBatchCh = [];
+    this.pushBatchFrames = 0;
+    this.pushBatchPubMs = undefined;
+    this.pushBatchPts = undefined;
+  }
+
+  private handleArrivalGap(gapMs: number): void {
+    const diff = Math.abs(gapMs - this.lastGapMs);
+    this.lastGapMs = gapMs;
+    this.jitterMs = this.jitterMs * 0.85 + diff * 0.15;
+
+    // NetEQ-style proactive jitter-envelope sizing:
+    // On wired Ethernet (gaps <= 15 ms), buffer stays ultra-low (45 ms).
+    // On WiFi (e.g. macOS AWDL 95 ms off-channel scans every 525 ms), the very first
+    // observed stall immediately expands targetMs above the stall envelope so the worklet
+    // smoothly time-scales cushion up and absorbs all subsequent stalls with zero underruns.
+    if (this.loopbackTimer || gapMs <= 28 || gapMs > 600) return;
+    const now = Date.now();
+    if (gapMs >= this.peakGapMs || now - this.peakGapAt > 15_000) {
+      this.peakGapMs = gapMs;
+      this.peakGapAt = now;
+    }
+    const maxCapMs = this.activeTransport?.kind === 'll-hls' ? 280 : 200;
+    const desiredMs = Math.min(maxCapMs, Math.ceil(this.peakGapMs + 40));
+    if (desiredMs > this.targetMs) {
+      this.targetMs = desiredMs;
+      const targetFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
+      const slackFrames = Math.max(targetFrames * 2, Math.round((160 * this.currentSampleRate) / 1000));
+      this.worklet?.port.postMessage({ t: 'target', target: targetFrames, slack: slackFrames });
+    }
+  }
+
   private handleUnits(units: EncodedAudioUnit[], meta: { bytes: number; behindMs?: number; raptorqRepairs?: number }): void {
     this.bytesWindow += meta.bytes;
     const now = Date.now();
@@ -725,16 +816,24 @@ export class WaveyPlayerEngine {
     if (!this.decoder) return;
 
     for (const unit of units) {
+      const syncFrames = this.decoder.decodeSync(unit);
+      if (syncFrames !== null) {
+        for (const f of syncFrames) {
+          this.enqueueDecodedFrame(f.channels, f.publishedMs, f.ptsSamples);
+        }
+        continue;
+      }
       void this.decoder.decode(unit).then((frames) => {
         for (const f of frames) {
-          this.worklet?.port.postMessage({
-            t: 'push',
-            ch: f.channels,
-            ...(f.publishedMs !== undefined ? { pub: f.publishedMs } : {}),
-            ...(f.ptsSamples !== undefined ? { pts: f.ptsSamples } : {}),
-          });
+          this.enqueueDecodedFrame(f.channels, f.publishedMs, f.ptsSamples);
+        }
+        if (this.pushBatchFrames >= 192 || units.length > 1) {
+          this.flushDecodedBatch();
         }
       });
+    }
+    if (this.pushBatchFrames >= 192 || units.length > 1) {
+      this.flushDecodedBatch();
     }
   }
 
@@ -742,6 +841,20 @@ export class WaveyPlayerEngine {
     if (m.t !== 'stats') return;
     if (m.state === 'playing' && this.state !== 'playing') this.setState('playing');
     if (m.playingPts !== undefined) this.lastAudioPtsSamples = m.playingPts;
+
+    // Self-healing fallback: if an underrun still occurs (e.g. before onArrivalGap fires),
+    // jump immediately above the observed peak gap (or +25 ms) capped at 200 ms.
+    if (m.underruns > this.lastUnderruns && !this.loopbackTimer) {
+      this.lastUnderruns = m.underruns;
+      const maxCapMs = this.activeTransport?.kind === 'll-hls' ? 280 : 200;
+      const nextTarget = Math.min(maxCapMs, Math.max(this.targetMs + 25, Math.ceil(this.peakGapMs + 40)));
+      if (nextTarget > this.targetMs) {
+        this.targetMs = nextTarget;
+        const targetFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
+        const slackFrames = Math.max(targetFrames * 2, Math.round((160 * this.currentSampleRate) / 1000));
+        this.worklet?.port.postMessage({ t: 'target', target: targetFrames, slack: slackFrames });
+      }
+    }
     this.listeners.meter?.(m.meter);
 
     const bufferMs = Math.round((m.buffered * 1000) / this.currentSampleRate);

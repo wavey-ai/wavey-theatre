@@ -3,6 +3,7 @@ import {
   WaveyPlayerEngine,
   type AudioMeterFrame,
   type CodecKind,
+  type FlacWasmModule,
   type OpusWasmModule,
   type PlayerState,
   type SignalPathTelemetry,
@@ -78,6 +79,7 @@ const DEFAULT_GLOBAL_EDGES: MeshEdgeInfo[] = [
 ];
 
 let opusWasmPromise: Promise<OpusWasmModule> | null = null;
+let flacWasmPromise: Promise<FlacWasmModule> | null = null;
 
 async function loadSoundKitOpusWasm(): Promise<OpusWasmModule> {
   if (opusWasmPromise) return opusWasmPromise;
@@ -94,6 +96,25 @@ async function loadSoundKitOpusWasm(): Promise<OpusWasmModule> {
     return await opusWasmPromise;
   } catch (err) {
     opusWasmPromise = null;
+    throw err;
+  }
+}
+
+async function loadSoundKitFlacWasm(): Promise<FlacWasmModule> {
+  if (flacWasmPromise) return flacWasmPromise;
+  flacWasmPromise = (async () => {
+    const base = window.location.pathname.startsWith('/play') ? '/play/soundkit-flac' : '/soundkit-flac';
+    const mod = (await import(/* @vite-ignore */ `${base}/soundkit_flac.js`)) as {
+      default: (input?: string | URL) => Promise<unknown>;
+      WasmFlacFrameDecoder: FlacWasmModule['WasmFlacFrameDecoder'];
+    };
+    await mod.default(`${base}/soundkit_flac_bg.wasm`);
+    return { WasmFlacFrameDecoder: mod.WasmFlacFrameDecoder };
+  })();
+  try {
+    return await flacWasmPromise;
+  } catch (err) {
+    flacWasmPromise = null;
     throw err;
   }
 }
@@ -288,7 +309,10 @@ export function App() {
     // 1. Direct URL override
     if (directUrl.trim()) {
       try {
-        const opusWasm = await loadSoundKitOpusWasm().catch(() => undefined);
+        const [opusWasm, flacWasm] = await Promise.all([
+          loadSoundKitOpusWasm().catch(() => undefined),
+          loadSoundKitFlacWasm().catch(() => undefined),
+        ]);
         if (activeTransport === 'll-hls') {
           await engineRef.current.connectDirectLlHls(directUrl.trim(), {
             codec: chosenRefCodec,
@@ -296,6 +320,7 @@ export function App() {
             channels: 2,
             frameUs: 1_000,
             ...(opusWasm ? { opusWasm } : {}),
+            ...(flacWasm ? { flacWasm } : {}),
             canvas: videoCanvasRef.current,
           });
         } else {
@@ -306,6 +331,7 @@ export function App() {
             channels: 2,
             frameUs: 1_000,
             ...(opusWasm ? { opusWasm } : {}),
+            ...(flacWasm ? { flacWasm } : {}),
             canvas: videoCanvasRef.current,
           });
         }
@@ -319,13 +345,17 @@ export function App() {
     // 2. Listener JWT via POST /v1/listen
     if (token.trim()) {
       try {
-        const opusWasm = await loadSoundKitOpusWasm().catch(() => undefined);
+        const [opusWasm, flacWasm] = await Promise.all([
+          loadSoundKitOpusWasm().catch(() => undefined),
+          loadSoundKitFlacWasm().catch(() => undefined),
+        ]);
         await engineRef.current.connect({
           apiUrl: apiUrl.trim() || 'https://api.wavey.io',
           token: token.trim(),
           ...(programmeId.trim() ? { stream: programmeId.trim() } : {}),
           transport: activeTransport,
           ...(opusWasm ? { opusWasm } : {}),
+          ...(flacWasm ? { flacWasm } : {}),
           ...(activeEdges.length > 0 ? { edges: activeEdges } : {}),
         });
       } catch (err) {
@@ -365,6 +395,7 @@ export function App() {
 
     try {
       const opusWasm = codec === 'opus-custom' || codec === 'opus' ? await loadSoundKitOpusWasm() : undefined;
+      const flacWasm = codec === 'flac' ? await loadSoundKitFlacWasm() : undefined;
       if (activeTransport === 'll-hls') {
         await engineRef.current.connectDirectLlHls(
           `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/stream.m3u8${tQuery}`,
@@ -374,8 +405,9 @@ export function App() {
             channels: 2,
             frameUs,
             mode: 'tail',
-            tailParts: 20,
+            tailParts: 25,
             ...(opusWasm ? { opusWasm } : {}),
+            ...(flacWasm ? { flacWasm } : {}),
             ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region } : {}),
             canvas: videoCanvasRef.current,
           },
@@ -392,6 +424,7 @@ export function App() {
               channels: 2,
               frameUs,
               ...(opusWasm ? { opusWasm } : {}),
+              ...(flacWasm ? { flacWasm } : {}),
               ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region } : {}),
               canvas: videoCanvasRef.current,
             },
@@ -407,8 +440,9 @@ export function App() {
                 channels: 2,
                 frameUs,
                 mode: 'tail',
-                tailParts: 20,
+                tailParts: 25,
                 ...(opusWasm ? { opusWasm } : {}),
+                ...(flacWasm ? { flacWasm } : {}),
                 ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region } : {}),
                 canvas: videoCanvasRef.current,
               },
