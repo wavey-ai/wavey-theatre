@@ -231,8 +231,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   // Serve built Wavey Theatre Vite app
-  if (u.pathname === '/theatre' || u.pathname.startsWith('/theatre/') || u.pathname.startsWith('/assets/')) {
-    const rel = u.pathname.startsWith('/assets/')
+  if (u.pathname === '/theatre' || u.pathname.startsWith('/theatre/') || u.pathname.startsWith('/assets/') || u.pathname.startsWith('/fonts/')) {
+    const rel = u.pathname.startsWith('/assets/') || u.pathname.startsWith('/fonts/')
       ? u.pathname.slice(1)
       : u.pathname === '/theatre' || u.pathname === '/theatre/'
         ? 'index.html'
@@ -545,10 +545,12 @@ try {
   // =========================================================================
   console.log('3. Running Wavey Theatre production app E2E in Chromium...');
   await page.goto(`${baseUrl}/theatre/`);
-  await page.getByRole('button', { name: /Studio AEP1 Loopback/i }).click();
-  await page.waitForTimeout(600);
-  await page.getByTitle('Drop').click();
-  await page.waitForTimeout(200);
+  // Click the centered Play button on the minimal widescreen stage (starts 48 kHz reference audio when no stream ID)
+  await page.locator('.play-veil').click();
+  await page.waitForTimeout(500);
+  // Open the secondary Signal / Ops view to verify live AudioWorklet LUFS & 48 kHz PTS telemetry
+  await page.getByRole('button', { name: /^Signal$/ }).click();
+  await page.waitForTimeout(300);
 
   const theatreCheck = await page.evaluate(() => {
     const text = document.body.innerText;

@@ -52,19 +52,13 @@ interface WaveyPlayBootstrap {
   edgeRouterUrl?: string;
 }
 
-interface BeatPulse {
-  id: string;
-  icon: string;
-  label: string;
-  pts: number;
-  region: string;
-}
+type TheatreView = 'stage' | 'signal';
 
-const TRANSPORTS: { id: TransportPreference; label: string; hint: string }[] = [
-  { id: 'auto', label: 'Auto (Lowest Latency)', hint: 'WT → WebRTC UDP → LL-HLS' },
-  { id: 'webtransport', label: 'WebTransport (QUIC UDP)', hint: '~10–25 ms' },
-  { id: 'webrtc-udp', label: 'WebRTC Data (Unreliable UDP)', hint: '~15–35 ms' },
-  { id: 'll-hls', label: 'Custom LL-HLS', hint: '~60–150 ms' },
+const TRANSPORTS: { id: TransportPreference; label: string }[] = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'webtransport', label: 'WebTransport' },
+  { id: 'webrtc-udp', label: 'WebRTC UDP' },
+  { id: 'll-hls', label: 'LL-HLS' },
 ];
 
 const DEFAULT_GLOBAL_EDGES: MeshEdgeInfo[] = [
@@ -120,17 +114,19 @@ function readInitialProgrammeId(boot: WaveyPlayBootstrap | null): string {
 
 export function App() {
   const boot = getPlayBootstrap();
-  const initialUrlParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
+  const initialParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
   const initialProgrammeId = readInitialProgrammeId(boot);
   const initialEdges = boot?.edges && boot.edges.length > 0 ? boot.edges.map(toMeshEdgeInfo) : DEFAULT_GLOBAL_EDGES;
-  const initialRegion = initialUrlParams.get('region');
-  const initialPinned = initialRegion
-    ? initialEdges.filter((e) => e.region === initialRegion).map((e) => e.id)
-    : [];
+  const initialRegion = initialParams.get('region');
+  const initialPinned = initialRegion ? initialEdges.filter((e) => e.region === initialRegion).map((e) => e.id) : [];
 
   const engineRef = useRef<WaveyPlayerEngine | null>(null);
+  const screenRef = useRef<HTMLDivElement | null>(null);
   const videoCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const audioCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const phaseRef = useRef(0);
+
+  const [view, setView] = useState<TheatreView>(initialParams.get('view') === 'signal' ? 'signal' : 'stage');
   const [transport, setTransport] = useState<TransportPreference>('auto');
   const [state, setState] = useState<PlayerState>('idle');
   const [telemetry, setTelemetry] = useState<SignalPathTelemetry | null>(null);
@@ -140,22 +136,14 @@ export function App() {
   const [programmeId, setProgrammeId] = useState(initialProgrammeId);
   const [programmeInfo, setProgrammeInfo] = useState<ProgrammeBootstrap | null>(boot?.programme ?? null);
   const [cfPop, setCfPop] = useState<string>(boot?.pop ?? '');
-  const [ticket, setTicket] = useState(boot?.ticket ?? initialUrlParams.get('t') ?? '');
-  const [token, setToken] = useState(boot?.token ?? initialUrlParams.get('token') ?? '');
+  const [ticket, setTicket] = useState(boot?.ticket ?? initialParams.get('t') ?? '');
+  const [token, setToken] = useState(boot?.token ?? initialParams.get('token') ?? '');
   const [directUrl, setDirectUrl] = useState('');
   const [meshEdges, setMeshEdges] = useState<MeshEdgeInfo[]>(initialEdges);
   const [selectedEdges, setSelectedEdges] = useState<string[]>(initialPinned);
   const [volume, setVolume] = useState(0.9);
+  const [muted, setMuted] = useState(false);
   const [error, setError] = useState('');
-  const [pulses, setPulses] = useState<BeatPulse[]>([
-    {
-      id: 'init-1',
-      icon: '🎛️',
-      label: '48 kHz master clock locked',
-      pts: 0,
-      region: boot?.nearest?.region ?? 'gb-lon',
-    },
-  ]);
 
   useEffect(() => {
     const engine = new WaveyPlayerEngine();
@@ -167,17 +155,26 @@ export function App() {
       telemetry: (t) => setTelemetry(t),
       meter: (m) => {
         setMeter(m);
-        drawStage(canvasRef.current, m);
+        phaseRef.current += 0.045;
+        drawMinimalScope(audioCanvasRef.current, m, phaseRef.current);
       },
       error: (e) => setError(e.message),
     });
+    drawIdleScope(audioCanvasRef.current);
     return () => {
       unsub();
       engine.stop();
     };
   }, []);
 
-  // Refresh live 11-region RTTs from Cloudflare Anycast Edge Router (edge.wavey.io/nearest)
+  // Redraw ambient canvas cleanly when switching back to stage view
+  useEffect(() => {
+    if (view === 'stage' && !meter) {
+      drawIdleScope(audioCanvasRef.current);
+    }
+  }, [view, meter]);
+
+  // Load live 11-region RTTs from Cloudflare Anycast router when not already SSR-bootstrapped
   useEffect(() => {
     if (boot?.edges && boot.edges.length > 0) return;
     if (typeof window !== 'undefined' && (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost')) {
@@ -199,11 +196,17 @@ export function App() {
 
   const nearestEdge = meshEdges.find((e) => e.healthy) ?? meshEdges[0];
   const isActive = state === 'playing' || state === 'buffering' || state === 'connecting';
+  const hasVideo = Boolean(telemetry?.video?.decodedFrames);
+  const displayTitle =
+    programmeInfo && programmeInfo.requestedId === programmeId.trim() && programmeInfo.foundInDb
+      ? programmeInfo.name
+      : programmeId.trim() || '';
 
-  async function handleStartLive() {
+  async function handleConnectLive() {
     setError('');
     if (!engineRef.current) return;
     if (videoCanvasRef.current) engineRef.current.setVideoCanvas(videoCanvasRef.current);
+
     if (directUrl.trim()) {
       try {
         if (transport === 'webrtc-udp') {
@@ -220,6 +223,7 @@ export function App() {
         return;
       }
     }
+
     if (token.trim()) {
       try {
         await engineRef.current.connect({
@@ -234,6 +238,7 @@ export function App() {
       }
       return;
     }
+
     const cleanId = programmeId.trim();
     if (cleanId) {
       const targetStream =
@@ -262,10 +267,12 @@ export function App() {
         return;
       }
     }
-    setError('Enter a Programme ULID / ID, paste a listener token or direct URL, or click "Studio AEP1 Loopback" to audition locally.');
+
+    // No programme configured yet: audition local 48 kHz studio reference audio cleanly
+    await handleStartReferenceAudio();
   }
 
-  async function handleStartLoopback() {
+  async function handleStartReferenceAudio() {
     setError('');
     if (!engineRef.current) return;
     const picked = selectedEdges[0];
@@ -279,6 +286,48 @@ export function App() {
 
   function handleStop() {
     engineRef.current?.stop();
+    setMeter(null);
+    drawIdleScope(audioCanvasRef.current);
+  }
+
+  function handlePrimaryPlayToggle() {
+    if (isActive) {
+      handleStop();
+    } else if (directUrl.trim() || token.trim() || (programmeId.trim() && ticket.trim())) {
+      void handleConnectLive();
+    } else if (programmeId.trim()) {
+      void handleConnectLive();
+    } else {
+      void handleStartReferenceAudio();
+    }
+  }
+
+  function handleVolumeChange(next: number) {
+    setVolume(next);
+    setMuted(next === 0);
+    engineRef.current?.setVolume(next);
+  }
+
+  function handleToggleMute() {
+    if (muted) {
+      const restored = volume > 0 ? volume : 0.9;
+      setMuted(false);
+      setVolume(restored);
+      engineRef.current?.setVolume(restored);
+    } else {
+      setMuted(true);
+      engineRef.current?.setVolume(0);
+    }
+  }
+
+  function handleToggleFullscreen() {
+    const el = screenRef.current;
+    if (!el) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => undefined);
+    } else {
+      void el.requestFullscreen?.().catch(() => undefined);
+    }
   }
 
   function toggleEdge(id: string) {
@@ -290,306 +339,369 @@ export function App() {
     if (typeof window !== 'undefined' && window.location.pathname.startsWith('/play')) {
       const trimmed = nextId.trim();
       const targetPath = trimmed ? `/play/${encodeURIComponent(trimmed)}` : '/play';
-      const qs = window.location.search;
-      window.history.replaceState(null, '', `${targetPath}${qs}`);
+      window.history.replaceState(null, '', `${targetPath}${window.location.search}`);
     }
   }
 
-  function emitBeatPulse(icon: string, label: string) {
-    const pts = telemetry?.playingPtsSamples ?? 0;
-    const region = telemetry?.edgeRegion ?? nearestEdge?.region ?? 'local';
-    setPulses((prev) => [{ id: `${Date.now()}-${Math.random()}`, icon, label, pts, region }, ...prev.slice(0, 14)]);
-  }
-
   return (
-    <div className="theatre-shell">
-      <header className="topbar">
-        <div className="brand">
-          <div className="brand-mark">W</div>
-          <div>
-            <h1>Wavey Theatre</h1>
-          </div>
+    <div className="theatre-root">
+      <header className="theatre-header">
+        <div className="theatre-brand">
+          <h1 className="wavey-wordmark">WAVEY</h1>
+          {displayTitle && (
+            <div className="programme-crumb">
+              <span className="sep">/</span>
+              <span className="title">{displayTitle}</span>
+            </div>
+          )}
         </div>
 
-        <div className="transport-tabs">
-          {TRANSPORTS.map((t) => (
-            <button
-              key={t.id}
-              className={`tab ${transport === t.id ? 'active' : ''}`}
-              onClick={() => setTransport(t.id)}
-              title={t.hint}
-            >
-              {t.label}
-            </button>
-          ))}
+        <div className="header-actions">
+          {nearestEdge && (
+            <span className="edge-whisper num">
+              {cfPop ? `${cfPop} · ` : ''}
+              {nearestEdge.region}
+              {nearestEdge.rttMs !== null && nearestEdge.rttMs !== undefined ? ` · ${nearestEdge.rttMs}ms` : ''}
+            </span>
+          )}
+          <button
+            className={`icon-pill ${view === 'signal' ? 'active' : ''}`}
+            onClick={() => setView((v) => (v === 'stage' ? 'signal' : 'stage'))}
+            aria-pressed={view === 'signal'}
+          >
+            {view === 'stage' ? 'Signal' : 'Stage'}
+          </button>
         </div>
       </header>
 
-      {(programmeId.trim() || cfPop) && (
-        <div className="programme-bar" aria-label="Programme and Anycast Edge Routing">
-          <div className="programme-meta">
-            {programmeId.trim() ? (
-              <>
-                <strong style={{ fontSize: 13 }}>
-                  {programmeInfo && programmeInfo.requestedId === programmeId.trim()
-                    ? programmeInfo.name
-                    : `Programme ${programmeId.trim()}`}
-                </strong>
-                <span className="pill-badge">{programmeId.trim()}</span>
-                {programmeInfo && programmeInfo.requestedId === programmeId.trim() && (
-                  <span className="pill-badge muted">
-                    {programmeInfo.codec.toUpperCase()} · {Math.round(programmeInfo.bitrate / 1000)} kbps · {programmeInfo.channels}ch
-                    {programmeInfo.foundInDb ? ` · ${programmeInfo.status}` : ''}
-                  </span>
-                )}
-              </>
-            ) : (
-              <span style={{ color: 'var(--muted)' }}>
-                No programme selected — enter a Programme ULID/ID or visit <code>/play/&lt;ulid&gt;</code>
+      <main className="theatre-main">
+        {/* Primary View: Minimal Widescreen Theatre Stage (video + audio-only) */}
+        <div
+          ref={screenRef}
+          className={`screen-frame ${isActive ? 'live' : ''}`}
+          style={{ display: view === 'stage' ? 'block' : 'none' }}
+        >
+          <canvas
+            ref={videoCanvasRef}
+            className="stage-canvas"
+            width={1280}
+            height={720}
+            style={{ display: hasVideo ? 'block' : 'none' }}
+          />
+          <canvas
+            ref={audioCanvasRef}
+            className="stage-canvas"
+            width={1280}
+            height={720}
+            style={{ display: hasVideo ? 'none' : 'block' }}
+          />
+
+          {!isActive && (
+            <button
+              className="play-veil"
+              onClick={handlePrimaryPlayToggle}
+              aria-label="Play"
+            >
+              <span className="play-disc">
+                <PlayIcon />
               </span>
-            )}
-          </div>
-          {nearestEdge && (
-            <span className="pill-badge live">
-              {cfPop ? `PoP ${cfPop} → ` : ''}
-              {nearestEdge.host ?? nearestEdge.id}
-              {nearestEdge.rttMs !== null && nearestEdge.rttMs !== undefined ? ` · ${nearestEdge.rttMs} ms` : ` (${nearestEdge.region})`}
-            </span>
-          )}
-        </div>
-      )}
-
-      <div className="grid">
-        {/* Main Stage + Signal Path Lens */}
-        <div className="card">
-          <div style={{ position: 'relative' }}>
-            <canvas
-              ref={videoCanvasRef}
-              className="stage-canvas"
-              width={1100}
-              height={420}
-              style={{ display: telemetry?.video?.decodedFrames ? 'block' : 'none' }}
-            />
-            <canvas
-              ref={canvasRef}
-              className="stage-canvas"
-              width={1100}
-              height={420}
-              style={{ display: telemetry?.video?.decodedFrames ? 'none' : 'block' }}
-            />
-          </div>
-
-          <div className="stage-controls">
-            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-              {!isActive ? (
-                <>
-                  <button className="btn-primary" onClick={() => void handleStartLoopback()}>
-                    &#9654; Studio AEP1 Loopback (24-bit / 48 kHz)
-                  </button>
-                  <button className="btn-secondary" onClick={() => void handleStartLive()}>
-                    {programmeId.trim() ? `Connect ${programmeId.trim().slice(0, 14)}${programmeId.trim().length > 14 ? '…' : ''}` : 'Connect Live Stream'}
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button className="btn-primary" onClick={handleStop}>
-                    &#9632; Stop
-                  </button>
-                  <button className="btn-secondary" onClick={() => engineRef.current?.resync()}>
-                    Jump to Live Edge
-                  </button>
-                </>
-              )}
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12, color: 'var(--muted)' }}>
-              <span>Gain</span>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.01}
-                value={volume}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  setVolume(v);
-                  engineRef.current?.setVolume(v);
-                }}
-              />
-              <span style={{ fontFamily: 'ui-monospace, monospace', minWidth: 36 }}>{Math.round(volume * 100)}%</span>
-            </div>
-          </div>
-
-          {error && (
-            <div style={{ marginTop: 12, color: '#fb7185', fontSize: 12, background: 'rgba(251,113,133,0.1)', padding: '8px 12px', borderRadius: 8 }}>
-              {error}
-            </div>
+              {displayTitle && <span className="play-veil-caption">{displayTitle}</span>}
+            </button>
           )}
 
-          {/* Live Signal Path Lens */}
-          <div className="signal-chain" aria-label="Live Signal Path">
-            <div className="hop ingest">
-              <span>Ingest</span>
-              <strong>AEP1 / 48 kHz</strong>
+          {error && <div className="stage-error">{error}</div>}
+
+          <div className="transport-bar">
+            <div className="transport-group">
+              <button
+                className="ctrl-btn"
+                onClick={handlePrimaryPlayToggle}
+                aria-label={isActive ? 'Stop' : 'Play'}
+                title={isActive ? 'Stop' : 'Play'}
+              >
+                {isActive ? <StopIcon /> : <PlayIcon size={14} />}
+              </button>
+
+              <button
+                className={`live-dot-btn ${isActive ? 'on' : ''}`}
+                onClick={() => (isActive ? engineRef.current?.resync() : handlePrimaryPlayToggle())}
+                title={isActive ? 'Jump to live edge' : 'Play'}
+              >
+                <span className="live-dot" />
+                <span>{state === 'connecting' || state === 'buffering' ? state : 'LIVE'}</span>
+              </button>
+
+              <div className="vol-wrap">
+                <button
+                  className="ctrl-btn"
+                  onClick={handleToggleMute}
+                  aria-label={muted ? 'Unmute' : 'Mute'}
+                  title={muted ? 'Unmute' : 'Mute'}
+                >
+                  <VolumeIcon muted={muted} />
+                </button>
+                <input
+                  className="vol-slider"
+                  type="range"
+                  aria-label="Volume"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={muted ? 0 : volume}
+                  onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                />
+              </div>
             </div>
-            <span className="arrow">→</span>
-            <div className="hop backbone">
-              <span>Mesh Backbone</span>
-              <strong>Needletail ({meshEdges.length || 11} edges)</strong>
-            </div>
-            <span className="arrow">→</span>
-            <div className="hop edge">
-              <span>Active Edge</span>
-              <strong>
+
+            <div className="transport-group">
+              <span className="format-whisper num">
                 {telemetry
-                  ? `${telemetry.edgeNode} (${telemetry.edgeRegion})`
-                  : nearestEdge
-                    ? `${nearestEdge.id} (${nearestEdge.region})`
-                    : 'standby'}
-              </strong>
-            </div>
-            <span className="arrow">→</span>
-            <div className="hop backbone">
-              <span>Transport</span>
-              <strong>{(telemetry?.transport ?? transport).toUpperCase()}</strong>
-            </div>
-            <span className="arrow">→</span>
-            <div className="hop edge">
-              <span>AudioWorklet</span>
-              <strong>{telemetry ? `${telemetry.codec.toUpperCase()} · ${telemetry.bufferMs} ms` : 'idle'}</strong>
-            </div>
-          </div>
-
-          <div className="metrics-grid">
-            <div className="metric-box">
-              <div className="label">Glass-to-Ear</div>
-              <div className="val" style={{ color: 'var(--emerald)' }}>
-                {telemetry?.latencyMs !== null && telemetry?.latencyMs !== undefined ? `${telemetry.latencyMs} ms` : '—'}
-              </div>
-            </div>
-            <div className="metric-box">
-              <div className="label">Playout Buffer</div>
-              <div className="val">{telemetry ? `${telemetry.bufferMs} / ${telemetry.targetMs} ms` : '—'}</div>
-            </div>
-            <div className="metric-box">
-              <div className="label">Loudness / Phase</div>
-              <div className="val">
-                {meter ? `${meter.lufs.toFixed(1)} LUFS · ${meter.correlation >= 0 ? '+' : ''}${meter.correlation.toFixed(2)}` : '—'}
-              </div>
-            </div>
-            <div className="metric-box">
-              <div className="label">Jitter</div>
-              <div className="val">{telemetry ? `${telemetry.jitterMs.toFixed(1)} ms` : '—'}</div>
-            </div>
-            <div className="metric-box">
-              <div className="label">Underruns / FEC</div>
-              <div className="val">{telemetry ? `${telemetry.underruns} / ${telemetry.raptorqRepairs}` : '0 / 0'}</div>
-            </div>
-            <div className="metric-box">
-              <div className="label">Wire Rate</div>
-              <div className="val">{telemetry ? `${telemetry.kbpsIn} kbps` : '—'}</div>
-            </div>
-            <div className="metric-box">
-              <div className="label">Video / A-V Drift</div>
-              <div className="val">
-                {telemetry?.video
-                  ? `${telemetry.video.width}x${telemetry.video.height}@${telemetry.video.fps} · ${telemetry.video.avDriftMs}ms`
-                  : 'Audio only'}
-              </div>
+                  ? `${telemetry.codec.toUpperCase()} · ${telemetry.sampleRate / 1000} kHz${
+                      telemetry.latencyMs !== null ? ` · ${telemetry.latencyMs} ms` : ''
+                    }`
+                  : '48 kHz'}
+              </span>
+              <button
+                className="ctrl-btn"
+                onClick={handleToggleFullscreen}
+                aria-label="Fullscreen"
+                title="Fullscreen"
+              >
+                <FullscreenIcon />
+              </button>
             </div>
           </div>
         </div>
 
-        {/* Right Rail: Programme + Edge Pinning + Live Connect + Same-Beat Room */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <div className="card">
-            <h2 className="section-title">Programme &amp; Edge Targeting</h2>
-            <div className="field">
-              <label>Programme ULID / Stream ID</label>
-              <input
-                placeholder="01J9WAVEYLIVE0000000000001 or 2001"
-                value={programmeId}
-                onChange={(e) => handleProgrammeChange(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label>Edge Ticket (NTL1, optional ?t=)</label>
-              <input
-                type="password"
-                placeholder="NTL1...."
-                value={ticket}
-                onChange={(e) => setTicket(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label>Listener Token (HS256 JWT, optional)</label>
-              <input
-                type="password"
-                placeholder="eyJhbGciOiJIUzI1NiIs..."
-                value={token}
-                onChange={(e) => setToken(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label>Direct LL-HLS (.m3u8) or WebRTC WHEP URL (optional)</label>
-              <input
-                placeholder="https://edge.wavey.io/rtc/2001?t=..."
-                value={directUrl}
-                onChange={(e) => setDirectUrl(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label>Wavey API</label>
-              <input value={apiUrl} onChange={(e) => setApiUrl(e.target.value)} />
-            </div>
-            <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 8 }}>
-              Global mesh edges ({selectedEdges.length === 0 ? 'auto nearest via Cloudflare Anycast' : `${selectedEdges.length} pinned`}):
-            </div>
-            <div className="edge-pills">
-              {meshEdges.length === 0 ? (
-                <span style={{ fontSize: 11, color: 'var(--muted)' }}>Loading live 11-region edges...</span>
-              ) : (
-                meshEdges.map((e, idx) => (
-                  <button
-                    key={e.id}
-                    className={`edge-pill ${selectedEdges.includes(e.id) ? 'selected' : ''} ${idx === 0 && e.healthy ? 'fastest' : ''}`}
-                    onClick={() => toggleEdge(e.id)}
-                    title={e.host ?? e.id}
-                  >
-                    {e.site ? `${e.site} (${e.region})` : `${e.id} (${e.region})`}
-                    {e.rttMs !== null && e.rttMs !== undefined ? ` · ${e.rttMs}ms` : ''}
-                  </button>
-                ))
-              )}
-            </div>
-          </div>
-
-          <div className="card">
-            <h2 className="section-title">Same-Beat Room (48 kHz PTS)</h2>
-            <div className="reaction-row">
-              <button className="reaction-btn" onClick={() => emitBeatPulse('⚡', 'Drop hit')} title="Drop">⚡</button>
-              <button className="reaction-btn" onClick={() => emitBeatPulse('🔥', 'Heat')} title="Fire">🔥</button>
-              <button className="reaction-btn" onClick={() => emitBeatPulse('🌊', 'Wavey')} title="Wavey">🌊</button>
-              <button className="reaction-btn" onClick={() => emitBeatPulse('🎛️', 'Mix crisp')} title="Crisp">🎛️</button>
-            </div>
-            <div className="pulse-list">
-              {pulses.map((p) => (
-                <div className="pulse-item" key={p.id}>
-                  <span>
-                    {p.icon} {p.label} <small style={{ color: 'var(--muted)' }}>· {p.region}</small>
-                  </span>
-                  <span className="pts-tag">PTS {p.pts}</span>
+        {/* Secondary View: Signal & Engineering Controls (Wavey Ops style) */}
+        {view === 'signal' && (
+          <div className="signal-view">
+            <section className="ops-panel">
+              <div className="ops-panel-head">
+                <h2>Signal Path &amp; Telemetry</h2>
+                <span className="edge-whisper num">
+                  {telemetry ? `${telemetry.edgeNode} (${telemetry.edgeRegion})` : 'standby'}
+                </span>
+              </div>
+              <div className="ops-panel-body">
+                <div className="ops-metrics">
+                  <div className="ops-tile">
+                    <div className="k">Glass-to-Ear</div>
+                    <div className="v accent num">
+                      {telemetry?.latencyMs !== null && telemetry?.latencyMs !== undefined ? `${telemetry.latencyMs} ms` : '—'}
+                    </div>
+                  </div>
+                  <div className="ops-tile">
+                    <div className="k">Buffer</div>
+                    <div className="v num">{telemetry ? `${telemetry.bufferMs} / ${telemetry.targetMs} ms` : '—'}</div>
+                  </div>
+                  <div className="ops-tile">
+                    <div className="k">Loudness</div>
+                    <div className="v num">{meter ? `${meter.lufs.toFixed(1)} LUFS` : '—'}</div>
+                  </div>
+                  <div className="ops-tile">
+                    <div className="k">Phase</div>
+                    <div className="v num">
+                      {meter ? `${meter.correlation >= 0 ? '+' : ''}${meter.correlation.toFixed(2)}` : '—'}
+                    </div>
+                  </div>
+                  <div className="ops-tile">
+                    <div className="k">Jitter</div>
+                    <div className="v num">{telemetry ? `${telemetry.jitterMs.toFixed(1)} ms` : '—'}</div>
+                  </div>
+                  <div className="ops-tile">
+                    <div className="k">Underruns / FEC</div>
+                    <div className="v num">{telemetry ? `${telemetry.underruns} / ${telemetry.raptorqRepairs}` : '0 / 0'}</div>
+                  </div>
+                  <div className="ops-tile">
+                    <div className="k">Wire Rate</div>
+                    <div className="v num">{telemetry ? `${telemetry.kbpsIn} kbps` : '—'}</div>
+                  </div>
+                  <div className="ops-tile">
+                    <div className="k">48 kHz PTS</div>
+                    <div className="v num">{telemetry ? `PTS ${telemetry.playingPtsSamples}` : 'PTS 0'}</div>
+                  </div>
                 </div>
-              ))}
-            </div>
+
+                <div className="ops-chain">
+                  <span>AEP1 48k</span>
+                  <span className="arrow">→</span>
+                  <span>Needletail ({meshEdges.length})</span>
+                  <span className="arrow">→</span>
+                  <span>{telemetry ? telemetry.edgeNode : nearestEdge?.id ?? 'auto'}</span>
+                  <span className="arrow">→</span>
+                  <span>{(telemetry?.transport ?? transport).toUpperCase()}</span>
+                  <span className="arrow">→</span>
+                  <span>{telemetry ? telemetry.codec.toUpperCase() : 'idle'}</span>
+                </div>
+
+                <div style={{ marginTop: 16 }}>
+                  <div style={{ fontSize: 11, color: 'var(--text-3)', marginBottom: 8 }}>
+                    Global Edges ({selectedEdges.length === 0 ? 'auto nearest' : `${selectedEdges.length} pinned`})
+                  </div>
+                  <div className="edge-table">
+                    {meshEdges.map((e, idx) => (
+                      <button
+                        key={e.id}
+                        className={`edge-row ${selectedEdges.includes(e.id) ? 'selected' : ''} ${idx === 0 && e.healthy ? 'fastest' : ''}`}
+                        onClick={() => toggleEdge(e.id)}
+                      >
+                        <span>{e.site ?? e.id}</span>
+                        <span className="rtt num">
+                          {e.rttMs !== null && e.rttMs !== undefined ? `${e.rttMs}ms` : e.region}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section className="ops-panel">
+              <div className="ops-panel-head">
+                <h2>Source &amp; Transport</h2>
+                <span className="edge-whisper">{state}</span>
+              </div>
+              <div className="ops-panel-body">
+                <div className="ops-tabs">
+                  {TRANSPORTS.map((t) => (
+                    <button
+                      key={t.id}
+                      className={`ops-tab ${transport === t.id ? 'active' : ''}`}
+                      onClick={() => setTransport(t.id)}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="ops-field">
+                  <label>Programme ULID / Stream ID</label>
+                  <input
+                    placeholder="01J9WAVEYLIVE0000000000001"
+                    value={programmeId}
+                    onChange={(e) => handleProgrammeChange(e.target.value)}
+                  />
+                </div>
+                <div className="ops-field">
+                  <label>Edge Ticket (NTL1)</label>
+                  <input
+                    type="password"
+                    placeholder="NTL1..."
+                    value={ticket}
+                    onChange={(e) => setTicket(e.target.value)}
+                  />
+                </div>
+                <div className="ops-field">
+                  <label>Listener Token (JWT)</label>
+                  <input
+                    type="password"
+                    placeholder="eyJhbGciOiJIUzI1NiIs..."
+                    value={token}
+                    onChange={(e) => setToken(e.target.value)}
+                  />
+                </div>
+                <div className="ops-field">
+                  <label>Direct WHEP / LL-HLS URL</label>
+                  <input
+                    placeholder="https://edge.wavey.io/rtc/2001?t=..."
+                    value={directUrl}
+                    onChange={(e) => setDirectUrl(e.target.value)}
+                  />
+                </div>
+                <div className="ops-field">
+                  <label>Wavey API</label>
+                  <input value={apiUrl} onChange={(e) => setApiUrl(e.target.value)} />
+                </div>
+
+                {error && (
+                  <div style={{ color: 'var(--bad)', fontSize: 12, marginTop: 6 }}>{error}</div>
+                )}
+
+                <div className="ops-btn-row">
+                  {!isActive ? (
+                    <>
+                      <button
+                        className="btn-pink"
+                        onClick={() => {
+                          void handleConnectLive();
+                          setView('stage');
+                        }}
+                      >
+                        Connect
+                      </button>
+                      <button
+                        className="btn-ghost"
+                        onClick={() => void handleStartReferenceAudio()}
+                      >
+                        Reference Audio (AEP1 48 kHz)
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button className="btn-pink" onClick={handleStop}>
+                        Stop
+                      </button>
+                      <button className="btn-ghost" onClick={() => engineRef.current?.resync()}>
+                        Jump to Live Edge
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            </section>
           </div>
-        </div>
-      </div>
+        )}
+      </main>
     </div>
   );
 }
 
-function drawStage(canvas: HTMLCanvasElement | null, m: AudioMeterFrame): void {
+/* ---------- Minimal SVG Icons ---------- */
+
+function PlayIcon({ size = 20 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l11.02-6.86a1 1 0 0 0 0-1.7L9.52 4.29A1 1 0 0 0 8 5.14Z" />
+    </svg>
+  );
+}
+
+function StopIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <rect x="5" y="5" width="14" height="14" rx="2" />
+    </svg>
+  );
+}
+
+function VolumeIcon({ muted }: { muted: boolean }) {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+      {muted ? (
+        <path d="m22 9-6 6M16 9l6 6" />
+      ) : (
+        <>
+          <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+          <path d="M19 5.5a9.5 9.5 0 0 1 0 13" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+function FullscreenIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3" />
+    </svg>
+  );
+}
+
+/* ---------- Ultra-Minimal Dark-Black + Subtle-Pink Audio Scope ---------- */
+
+function drawIdleScope(canvas: HTMLCanvasElement | null): void {
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
@@ -597,52 +709,70 @@ function drawStage(canvas: HTMLCanvasElement | null, m: AudioMeterFrame): void {
   const h = canvas.height;
   ctx.clearRect(0, 0, w, h);
 
-  // Subtle horizontal reference lines
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+  // Whisper-quiet horizon hairline across the widescreen canvas
+  const grad = ctx.createLinearGradient(0, 0, w, 0);
+  grad.addColorStop(0, 'rgba(255, 37, 130, 0)');
+  grad.addColorStop(0.25, 'rgba(255, 37, 130, 0.14)');
+  grad.addColorStop(0.5, 'rgba(255, 160, 206, 0.22)');
+  grad.addColorStop(0.75, 'rgba(255, 37, 130, 0.14)');
+  grad.addColorStop(1, 'rgba(255, 37, 130, 0)');
+  ctx.strokeStyle = grad;
   ctx.lineWidth = 1;
-  for (let y = 60; y < h; y += 70) {
+  ctx.beginPath();
+  ctx.moveTo(0, h / 2);
+  ctx.lineTo(w, h / 2);
+  ctx.stroke();
+}
+
+function drawMinimalScope(canvas: HTMLCanvasElement | null, m: AudioMeterFrame, phase: number): void {
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  const midY = h * 0.5;
+  ctx.clearRect(0, 0, w, h);
+
+  // Subtle ambient pink aura breathing with audio energy
+  const energy = Math.max(0, Math.min(1, (m.lufs + 48) / 36));
+  const aura = ctx.createRadialGradient(w * 0.5, midY, 10, w * 0.5, midY, w * 0.42);
+  aura.addColorStop(0, `rgba(255, 37, 130, ${(0.04 + energy * 0.11).toFixed(3)})`);
+  aura.addColorStop(0.55, `rgba(255, 37, 130, ${(0.015 + energy * 0.04).toFixed(3)})`);
+  aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = aura;
+  ctx.fillRect(0, 0, w, h);
+
+  // Three sleek layered silk-wave threads driven by the 32 harmonic bands
+  const bands = m.bands;
+  const n = Math.max(1, bands.length);
+  const layers = [
+    { amp: 0.26, stroke: 'rgba(255, 37, 130, 0.22)', width: 2.2, shift: -0.6 },
+    { amp: 0.19, stroke: 'rgba(255, 92, 168, 0.48)', width: 1.4, shift: 0 },
+    { amp: 0.13, stroke: 'rgba(255, 226, 240, 0.78)', width: 1.0, shift: 0.5 },
+  ];
+
+  for (const layer of layers) {
     ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(w, y);
+    const steps = 160;
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const x = t * w;
+      const env = Math.sin(t * Math.PI); // Smooth cinema edge taper to zero
+      const bandPos = t * (n - 1);
+      const idx = Math.floor(bandPos);
+      const frac = bandPos - idx;
+      const b0 = bands[idx] ?? 0;
+      const b1 = bands[Math.min(n - 1, idx + 1)] ?? b0;
+      const b = b0 + (b1 - b0) * frac;
+      const wave =
+        Math.sin(t * 14 + phase + layer.shift) * 0.65 +
+        Math.sin(t * 29 - phase * 1.4 + layer.shift) * 0.35;
+      const y = midY + wave * env * (6 + b * h * layer.amp);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = layer.stroke;
+    ctx.lineWidth = layer.width;
     ctx.stroke();
   }
-
-  // Mirrored harmonic spectrum bars
-  const n = m.bands.length;
-  const padX = 48;
-  const barStep = (w - padX * 2) / n;
-  const barW = Math.max(8, barStep * 0.62);
-  const midY = h * 0.54;
-
-  for (let i = 0; i < n; i++) {
-    const energy = m.bands[i] ?? 0;
-    const amp = Math.max(6, energy * (h * 0.42));
-    const x = padX + i * barStep + (barStep - barW) / 2;
-    const grad = ctx.createLinearGradient(0, midY - amp, 0, midY + amp * 0.55);
-    grad.addColorStop(0, '#38bdf8');
-    grad.addColorStop(0.55, '#10b981');
-    grad.addColorStop(1, 'rgba(16, 185, 129, 0.12)');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.roundRect(x, midY - amp, barW, amp * 1.55, 5);
-    ctx.fill();
-  }
-
-  // Stereo True-Peak rails at bottom
-  const normL = Math.max(0, Math.min(1, (m.peakL + 60) / 60));
-  const normR = Math.max(0, Math.min(1, (m.peakR + 60) / 60));
-  const railW = (w - padX * 2 - 24) / 2;
-  ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
-  ctx.fillRect(padX, h - 28, railW, 6);
-  ctx.fillRect(padX + railW + 24, h - 28, railW, 6);
-
-  ctx.fillStyle = normL > 0.92 ? '#f59e0b' : '#10b981';
-  ctx.fillRect(padX, h - 28, railW * normL, 6);
-  ctx.fillStyle = normR > 0.92 ? '#f59e0b' : '#38bdf8';
-  ctx.fillRect(padX + railW + 24, h - 28, railW * normR, 6);
-
-  ctx.fillStyle = 'rgba(148, 163, 184, 0.75)';
-  ctx.font = '12px ui-monospace, SFMono-Regular, monospace';
-  ctx.fillText(`L ${m.peakL.toFixed(1)} dBFS`, padX, h - 36);
-  ctx.fillText(`R ${m.peakR.toFixed(1)} dBFS`, padX + railW + 24, h - 36);
 }
