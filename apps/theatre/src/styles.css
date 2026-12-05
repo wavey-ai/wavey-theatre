@@ -483,6 +483,13 @@ input {
   color: var(--pink);
 }
 
+.ops-tile .sub {
+  margin-top: 2px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--text-3);
+}
+
 .ops-chain {
   display: flex;
   flex-wrap: wrap;
