@@ -1,0 +1,61 @@
+// Unified MediaTransport interface implemented by WebTransport, WebRTC Unreliable UDP, and Custom LL-HLS.
+
+import type { AudioSampleFormat } from '../aep1';
+import type { CodecKind, TransportKind } from '../types';
+
+export interface EncodedAudioUnit {
+  codec: CodecKind;
+  data: Uint8Array;
+  sampleRate: number;
+  channels: 1 | 2;
+  frames: number;
+  /** Only set when codec === 'pcm'. */
+  pcmFormat?: AudioSampleFormat;
+  /** Publisher wall-clock Unix ms (for glass-to-ear latency). */
+  publishedMs?: number;
+  /** 48 kHz sample PTS (for Same-Beat sync). */
+  ptsSamples?: number;
+  /** True when recovered via RaptorQ FEC. */
+  repaired?: boolean;
+}
+
+export interface TransportFailure {
+  kind: 'drain' | 'overload' | 'unavailable' | 'network' | 'media';
+  message: string;
+  status?: number;
+  alternates?: string[];
+  recoverable: boolean;
+}
+
+export interface TransportSink {
+  onUnits(units: EncodedAudioUnit[], meta: { bytes: number; behindMs?: number; raptorqRepairs?: number }): void;
+  onLoss(lostUnits: number): void;
+  onArrivalGap(gapMs: number): void;
+  onFailure(failure: TransportFailure): void;
+  onResync?(skipped: { parts: number; ms: number }): void;
+}
+
+export interface MediaTransport {
+  readonly kind: TransportKind;
+  readonly isUnreliableUdp: boolean;
+  start(): Promise<void>;
+  stop(): void;
+  resync?(): void;
+}
+
+export function parseAlternatesHeader(headers: Headers): string[] {
+  const raw = headers.get('x-needletail-alternate-edges');
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function payloadKindToCodec(kind: number, frameCount: number, sampleRate: number): CodecKind {
+  if (kind === 1) return 'pcm';
+  if (kind === 3) return 'flac';
+  // Standard Opus frames are multiples of 2.5 ms (120 samples at 48 kHz); 48/64/72 are 1 ms Opus Custom.
+  const unit = (sampleRate * 2.5) / 1000;
+  return frameCount > 0 && frameCount % unit !== 0 ? 'opus-custom' : 'opus';
+}

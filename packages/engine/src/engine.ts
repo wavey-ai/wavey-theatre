@@ -1,0 +1,534 @@
+// WaveyPlayerEngine: lowest-latency multi-transport orchestrator.
+// Transport ladder:
+//   1. WebTransport (QUIC HTTP/3 unreliable datagrams — ~10-25 ms)
+//   2. WebRTC Unreliable DataChannel (UDP/DTLS/SCTP ordered=false, maxRetransmits=0 — ~15-35 ms)
+//   3. Custom Needletail LL-HLS (blocking reload + zero MSE buffer floor — ~60-180 ms)
+// Plus an instant Studio AEP1 Loopback mode for local audiophile testing!
+
+import {
+  Aep1Reassembler,
+  AudioPayloadKind,
+  AudioSampleFormat,
+  encodeSourceDatagram,
+  type FecDecoder,
+} from './aep1';
+import { encodeInterleavedS24Le, WaveyAudioDecoder, type OpusWasmModule } from './codecs/opus-player';
+import { buildWorkletSource, WORKLET_PROCESSOR_NAME, type WorkletStatsMessage } from './audio/worklet';
+import { CustomLlHlsLane } from './transports/ll-hls';
+import type { EncodedAudioUnit, MediaTransport, TransportFailure } from './transports/transport';
+import { WebRtcUdpLane } from './transports/webrtc-udp';
+import { WebTransportLane } from './transports/webtransport';
+import type {
+  AudioMeterFrame,
+  CodecKind,
+  EdgeCandidate,
+  ListenSession,
+  PlayerState,
+  SignalPathTelemetry,
+  TransportKind,
+  TransportPreference,
+} from './types';
+
+export interface ConnectConfig {
+  /** Wavey API base URL (default https://api.wavey.io). */
+  apiUrl?: string;
+  /** Listener access token (HS256 JWT with stream listen grant). */
+  token: string;
+  /** Preferred transport: 'auto' races lowest-latency ladder (WebTransport -> WebRTC UDP -> LL-HLS). */
+  transport?: TransportPreference;
+  /** Optional stream name override. */
+  stream?: string;
+  /** Optional preferred region (e.g. 'gb-lon', 'ap-northeast'). */
+  region?: string;
+  /** Optional allowlist of specific edge node names to connect to (e.g. ['lon-edge-1']). */
+  edges?: string[];
+  /** Optional SoundKit Opus WASM module (required for 1 ms Opus Custom). */
+  opusWasm?: OpusWasmModule;
+  /** Optional RaptorQ FEC decoder for UDP repair datagrams. */
+  fec?: () => FecDecoder;
+  /** Target playout buffer override (ms). Defaults: 16ms WT, 22ms WebRTC-UDP, 65ms LL-HLS. */
+  targetMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+export interface EngineListeners {
+  state?: (state: PlayerState) => void;
+  telemetry?: (telemetry: SignalPathTelemetry) => void;
+  meter?: (meter: AudioMeterFrame) => void;
+  error?: (err: Error) => void;
+  edgeSwitch?: (info: { from?: string; to: string; transport: TransportKind; reason: string }) => void;
+}
+
+const DEFAULT_BUFFER_MS: Record<TransportKind, number> = {
+  webtransport: 16,
+  'webrtc-udp': 22,
+  'll-hls': 65,
+  loopback: 14,
+};
+
+export class WaveyPlayerEngine {
+  private listeners: EngineListeners = {};
+  private ctx: AudioContext | undefined;
+  private worklet: AudioWorkletNode | undefined;
+  private decoder: WaveyAudioDecoder | undefined;
+  private activeTransport: MediaTransport | undefined;
+  private loopbackTimer: ReturnType<typeof setInterval> | undefined;
+  private session: ListenSession | undefined;
+  private activeEdge: EdgeCandidate | undefined;
+  private clockOffsetMs = 0;
+  private state: PlayerState = 'idle';
+  private volume = 1;
+  private jitterMs = 0;
+  private lastGapMs = 0;
+  private lostUnits = 0;
+  private raptorqRepairs = 0;
+  private bytesWindow = 0;
+  private bytesWindowAt = Date.now();
+  private kbpsIn = 0;
+  private targetMs = 16;
+  private currentCodec: CodecKind = 'pcm';
+  private currentSampleRate = 48_000;
+  private currentChannels: 1 | 2 = 2;
+  private currentFrameUs = 10_000;
+  private currentBitrateKbps = 0;
+
+  on(listeners: EngineListeners): () => void {
+    this.listeners = { ...this.listeners, ...listeners };
+    return () => {
+      this.listeners = {};
+    };
+  }
+
+  getState(): PlayerState {
+    return this.state;
+  }
+
+  setVolume(v: number): void {
+    this.volume = Math.max(0, Math.min(1, v));
+    this.worklet?.port.postMessage({ t: 'volume', value: this.volume });
+  }
+
+  resync(): void {
+    this.activeTransport?.resync?.();
+    const keepFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
+    this.worklet?.port.postMessage({ t: 'trim', keep: keepFrames });
+  }
+
+  /** Connects to a live Wavey Cloud stream via POST /v1/listen and starts the lowest-latency transport available. */
+  async connect(cfg: ConnectConfig): Promise<ListenSession> {
+    this.stop();
+    this.setState('connecting');
+
+    const base = (cfg.apiUrl ?? 'https://api.wavey.io').replace(/\/+$/, '');
+    const fetchFn = cfg.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    const laneReq = cfg.transport === 'll-hls' ? 'hls' : cfg.transport === 'webtransport' ? 'webtransport' : 'auto';
+    const started = Date.now();
+
+    const res = await fetchFn(`${base}/v1/listen`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        lane: laneReq,
+        ...(cfg.stream ? { stream: cfg.stream } : {}),
+        ...(cfg.region ? { region: cfg.region } : {}),
+        ...(cfg.edges?.length ? { edges: cfg.edges } : {}),
+        client: { sdk: '@wavey/player-engine', version: '0.1.0' },
+      }),
+    });
+
+    const ended = Date.now();
+    const json = (await res.json().catch(() => null)) as ListenSession | { error?: { message?: string } } | null;
+    if (!res.ok || !json || !('edges' in json)) {
+      const msg = (json && 'error' in json && json.error?.message) || `POST /v1/listen failed (HTTP ${res.status})`;
+      this.setState('failed');
+      throw new Error(msg);
+    }
+
+    this.session = json;
+    if (typeof json.server_time_ms === 'number') {
+      this.clockOffsetMs = json.server_time_ms - (started + ended) / 2;
+    }
+
+    this.currentCodec = json.stream.codec;
+    this.currentSampleRate = json.stream.sample_rate;
+    this.currentChannels = json.stream.channels;
+    this.currentFrameUs = json.stream.frame_us;
+    this.currentBitrateKbps = Math.round(json.stream.bitrate / 1000);
+
+    await this.setupAudioPipeline(cfg.opusWasm);
+    await this.connectBestEdge(json.edges, cfg);
+    return json;
+  }
+
+  /**
+   * Starts a real-time local Studio AEP1 Loopback session:
+   * Synthesizes a lush 48 kHz stereo harmonic chord -> packs genuine CRC-32 AEP1/RQD2/MAE1 datagrams ->
+   * parses through Aep1Reassembler -> decodes through WaveyAudioDecoder -> renders through the live AudioWorklet!
+   * Useful for instant zero-token verification of the full player, meters, and Signal Path HUD.
+   */
+  async startLoopback(opts: { transportLabel?: TransportKind; edgeNode?: string; edgeRegion?: string; codec?: CodecKind } = {}): Promise<void> {
+    this.stop();
+    this.setState('buffering');
+    this.currentCodec = opts.codec ?? 'pcm';
+    this.currentSampleRate = 48_000;
+    this.currentChannels = 2;
+    this.currentFrameUs = 10_000; // 10 ms epochs (480 samples)
+    this.currentBitrateKbps = this.currentCodec === 'pcm' ? 2304 : 256;
+    this.targetMs = DEFAULT_BUFFER_MS.loopback;
+    this.activeEdge = {
+      node: opts.edgeNode ?? 'lon-edge-1',
+      region: opts.edgeRegion ?? 'gb-lon',
+      site: 'London (Studio Loopback)',
+      distance_km: 12,
+      load: 0.04,
+      lanes: {},
+    };
+
+    await this.setupAudioPipeline(undefined);
+
+    const reassembler = new Aep1Reassembler();
+    const sessionStartNs = BigInt(Date.now()) * 1_000_000n;
+    const frameCount = 480; // 10 ms at 48 kHz
+    let epochId = 0n;
+    let sampleIndex = 0;
+    let blockId = 1;
+    const synthTransport: MediaTransport = {
+      kind: opts.transportLabel ?? 'webtransport',
+      isUnreliableUdp: (opts.transportLabel ?? 'webtransport') !== 'll-hls',
+      start: async () => undefined,
+      stop: () => undefined,
+    };
+    this.activeTransport = synthTransport;
+
+    // Generate 10 ms AEP1/RQD2 datagrams in real time
+    const emitEpoch = () => {
+      const chL = new Float32Array(frameCount);
+      const chR = new Float32Array(frameCount);
+      const nowS = sampleIndex / 48_000;
+      const bar = Math.floor(nowS / 2) % 4;
+      const roots = [110, 130.81, 146.83, 98.0]; // A2, C3, D3, G2
+      const root = roots[bar]!;
+
+      for (let i = 0; i < frameCount; i++) {
+        const t = (sampleIndex + i) / 48_000;
+        const beatPhase = (t * 2) % 1; // 120 BPM pulse
+        const kickEnv = Math.exp(-beatPhase * 12);
+        const kick = Math.sin(2 * Math.PI * (46 + 90 * Math.exp(-beatPhase * 28)) * beatPhase) * kickEnv * 0.42;
+        const padL =
+          0.16 * Math.sin(2 * Math.PI * root * t) +
+          0.11 * Math.sin(2 * Math.PI * (root * 1.5) * t + 0.4) +
+          0.08 * Math.sin(2 * Math.PI * (root * 2.005) * t);
+        const padR =
+          0.16 * Math.sin(2 * Math.PI * (root * 1.002) * t + 0.2) +
+          0.11 * Math.sin(2 * Math.PI * (root * 1.498) * t) +
+          0.08 * Math.sin(2 * Math.PI * (root * 2.5) * t + 0.7);
+        const shimmer = 0.04 * Math.sin(2 * Math.PI * (root * 4) * t) * (0.5 + 0.5 * Math.sin(2 * Math.PI * 0.5 * t));
+        chL[i] = Math.tanh(kick + padL + shimmer);
+        chR[i] = Math.tanh(kick + padR - shimmer * 0.7);
+      }
+
+      const s24 = encodeInterleavedS24Le([chL, chR]);
+      const dgram = encodeSourceDatagram({
+        shard: {
+          payloadKind: AudioPayloadKind.Pcm,
+          sampleFormat: AudioSampleFormat.S24Le,
+          flags: 0,
+          sessionId: sessionStartNs.toString(),
+          configGeneration: 1,
+          sampleRate: 48_000,
+          frameCount,
+          epochId,
+          ptsSamples: BigInt(sampleIndex),
+          groupId: 1,
+          groupIndex: 0,
+          groupCount: 1,
+          channelStart: 0,
+          channelCount: 2,
+          fragmentIndex: 0,
+          fragmentCount: 1,
+          payloadOffset: 0,
+          groupPayloadLen: s24.byteLength,
+        },
+        payload: s24,
+        symbolSize: 72 + s24.byteLength,
+        blockId: blockId++,
+      });
+
+      epochId += 1n;
+      sampleIndex += frameCount;
+
+      const assembled = reassembler.push(dgram);
+      for (const ep of assembled) {
+        this.handleUnits(
+          [
+            {
+              codec: 'pcm',
+              data: ep.payload,
+              sampleRate: ep.sampleRate,
+              channels: 2,
+              frames: ep.frameCount,
+              pcmFormat: ep.sampleFormat,
+              publishedMs: Date.now(),
+              ptsSamples: Number(ep.ptsSamples),
+            },
+          ],
+          { bytes: dgram.byteLength },
+        );
+      }
+    };
+
+    // Prime 2 epochs (20 ms) immediately, then tick every 10 ms
+    emitEpoch();
+    emitEpoch();
+    this.loopbackTimer = setInterval(emitEpoch, 10);
+  }
+
+  stop(): void {
+    if (this.loopbackTimer) {
+      clearInterval(this.loopbackTimer);
+      this.loopbackTimer = undefined;
+    }
+    this.activeTransport?.stop();
+    this.activeTransport = undefined;
+    this.decoder?.close();
+    this.decoder = undefined;
+    try {
+      this.worklet?.disconnect();
+    } catch {
+      // ignore
+    }
+    this.worklet = undefined;
+    if (this.ctx) {
+      void this.ctx.close().catch(() => undefined);
+      this.ctx = undefined;
+    }
+    if (this.state !== 'idle') this.setState('stopped');
+  }
+
+  private async setupAudioPipeline(opusWasm?: OpusWasmModule): Promise<void> {
+    const frameSamples = Math.max(48, Math.round((this.currentFrameUs * this.currentSampleRate) / 1_000_000));
+    this.decoder = new WaveyAudioDecoder({
+      codec: this.currentCodec,
+      sampleRate: this.currentSampleRate,
+      channels: this.currentChannels,
+      frameSamples,
+      ...(opusWasm ? { opusWasm } : {}),
+    });
+    await this.decoder.init();
+
+    const AudioCtx = (globalThis as { AudioContext?: typeof AudioContext }).AudioContext;
+    if (!AudioCtx) return;
+
+    const ctx = new AudioCtx({ sampleRate: this.currentSampleRate, latencyHint: 'interactive' });
+    this.ctx = ctx;
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => undefined);
+    }
+
+    const blob = new Blob([buildWorkletSource()], { type: 'application/javascript' });
+    const url = URL.createObjectURL(blob);
+    try {
+      await ctx.audioWorklet.addModule(url);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+
+    const targetFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
+    const node = new AudioWorkletNode(ctx, WORKLET_PROCESSOR_NAME, {
+      numberOfInputs: 0,
+      numberOfOutputs: 1,
+      outputChannelCount: [this.currentChannels],
+      processorOptions: {
+        channels: this.currentChannels,
+        capacityFrames: this.currentSampleRate * 2,
+        targetFrames,
+        slackFrames: Math.max(targetFrames, Math.round((30 * this.currentSampleRate) / 1000)),
+        volume: this.volume,
+      },
+    });
+    node.connect(ctx.destination);
+    node.port.onmessage = (ev: MessageEvent<WorkletStatsMessage>) => this.handleWorkletStats(ev.data);
+    this.worklet = node;
+  }
+
+  private async connectBestEdge(edges: EdgeCandidate[], cfg: ConnectConfig): Promise<void> {
+    const order = transportOrder(cfg.transport ?? 'auto');
+    let lastErr: Error | undefined;
+
+    for (const edge of edges) {
+      for (const kind of order) {
+        const lane = this.buildTransport(kind, edge, cfg);
+        if (!lane) continue;
+        try {
+          this.targetMs = cfg.targetMs ?? DEFAULT_BUFFER_MS[kind];
+          const targetFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
+          this.worklet?.port.postMessage({ t: 'target', target: targetFrames, slack: targetFrames * 2 });
+          await lane.start();
+          const prevEdge = this.activeEdge?.node;
+          this.activeTransport = lane;
+          this.activeEdge = edge;
+          this.setState('buffering');
+          this.listeners.edgeSwitch?.({
+            ...(prevEdge ? { from: prevEdge } : {}),
+            to: edge.node,
+            transport: kind,
+            reason: prevEdge ? 'failover' : 'connect',
+          });
+          return;
+        } catch (err) {
+          lane.stop();
+          lastErr = err instanceof Error ? err : new Error(String(err));
+        }
+      }
+    }
+
+    this.setState('failed');
+    throw lastErr ?? new Error('No compatible transport could connect to any edge');
+  }
+
+  private buildTransport(kind: TransportKind, edge: EdgeCandidate, cfg: ConnectConfig): MediaTransport | null {
+    const sink = {
+      onUnits: (units: EncodedAudioUnit[], meta: { bytes: number; behindMs?: number; raptorqRepairs?: number }) =>
+        this.handleUnits(units, meta),
+      onLoss: (lost: number) => {
+        this.lostUnits += lost;
+        if (this.decoder) {
+          const concealed = this.decoder.conceal(Math.round((this.currentFrameUs * this.currentSampleRate) / 1_000_000));
+          this.worklet?.port.postMessage({ t: 'push', ch: concealed.channels });
+        }
+      },
+      onArrivalGap: (gapMs: number) => {
+        const diff = Math.abs(gapMs - this.lastGapMs);
+        this.lastGapMs = gapMs;
+        this.jitterMs = this.jitterMs * 0.85 + diff * 0.15;
+      },
+      onFailure: (f: TransportFailure) => {
+        this.listeners.error?.(new Error(`${f.kind}: ${f.message}`));
+        if (!f.recoverable && this.session) {
+          const remaining = this.session.edges.filter((e) => e.node !== edge.node);
+          if (remaining.length > 0) {
+            this.setState('moving');
+            void this.connectBestEdge(remaining, cfg).catch((e) => {
+              this.listeners.error?.(e instanceof Error ? e : new Error(String(e)));
+            });
+          } else {
+            this.setState('failed');
+          }
+        }
+      },
+    };
+
+    if (kind === 'webtransport' && edge.lanes.wt) {
+      return new WebTransportLane({
+        url: edge.lanes.wt.url,
+        ...(edge.lanes.wt.cert_hashes ? { certHashes: edge.lanes.wt.cert_hashes } : {}),
+        ...(edge.lanes.wt.aep1_session_id ? { aep1SessionId: edge.lanes.wt.aep1_session_id } : {}),
+        ...(this.session?.edge_ticket ? { edgeTicket: this.session.edge_ticket } : {}),
+        ...(cfg.fec ? { fec: cfg.fec() } : {}),
+        sink,
+      });
+    }
+    if (kind === 'webrtc-udp' && edge.lanes.rtc) {
+      return new WebRtcUdpLane({
+        url: edge.lanes.rtc.url,
+        ...(edge.lanes.rtc.ice_servers ? { iceServers: edge.lanes.rtc.ice_servers } : {}),
+        ...(edge.lanes.rtc.channel_label ? { channelLabel: edge.lanes.rtc.channel_label } : {}),
+        ...(edge.lanes.rtc.aep1_session_id ? { aep1SessionId: edge.lanes.rtc.aep1_session_id } : {}),
+        ...(this.session?.edge_ticket ? { edgeTicket: this.session.edge_ticket } : {}),
+        ...(cfg.fec ? { fec: cfg.fec() } : {}),
+        ...(cfg.fetchImpl ? { fetchImpl: cfg.fetchImpl } : {}),
+        sink,
+      });
+    }
+    if (kind === 'll-hls' && edge.lanes.hls) {
+      return new CustomLlHlsLane({
+        url: edge.lanes.hls.url,
+        codec: this.currentCodec,
+        sampleRate: this.currentSampleRate,
+        channels: this.currentChannels,
+        frameUs: this.currentFrameUs,
+        ...(cfg.fetchImpl ? { fetchImpl: cfg.fetchImpl } : {}),
+        sink,
+      });
+    }
+    return null;
+  }
+
+  private handleUnits(units: EncodedAudioUnit[], meta: { bytes: number; behindMs?: number; raptorqRepairs?: number }): void {
+    this.bytesWindow += meta.bytes;
+    const now = Date.now();
+    if (now - this.bytesWindowAt >= 500) {
+      this.kbpsIn = Math.round(((this.bytesWindow * 8) / (now - this.bytesWindowAt)) * 10) / 10;
+      this.bytesWindow = 0;
+      this.bytesWindowAt = now;
+    }
+    if (meta.raptorqRepairs !== undefined) this.raptorqRepairs = meta.raptorqRepairs;
+    if (!this.decoder) return;
+
+    for (const unit of units) {
+      void this.decoder.decode(unit).then((frames) => {
+        for (const f of frames) {
+          this.worklet?.port.postMessage({
+            t: 'push',
+            ch: f.channels,
+            ...(f.publishedMs !== undefined ? { pub: f.publishedMs } : {}),
+            ...(f.ptsSamples !== undefined ? { pts: f.ptsSamples } : {}),
+          });
+        }
+      });
+    }
+  }
+
+  private handleWorkletStats(m: WorkletStatsMessage): void {
+    if (m.t !== 'stats') return;
+    if (m.state === 'playing' && this.state !== 'playing') this.setState('playing');
+    this.listeners.meter?.(m.meter);
+
+    const bufferMs = Math.round((m.buffered * 1000) / this.currentSampleRate);
+    const latencyMs =
+      m.playingPubMs !== undefined
+        ? Math.max(0, Math.round(m.wallMs + this.clockOffsetMs - m.playingPubMs))
+        : null;
+
+    this.listeners.telemetry?.({
+      state: this.state,
+      transport: this.activeTransport?.kind ?? null,
+      edgeNode: this.activeEdge?.node ?? '—',
+      edgeRegion: this.activeEdge?.region ?? '—',
+      edgeSite: this.activeEdge?.site ?? '—',
+      codec: this.currentCodec,
+      sampleRate: this.currentSampleRate,
+      channels: this.currentChannels,
+      frameUs: this.currentFrameUs,
+      bitrateKbps: this.currentBitrateKbps,
+      latencyMs,
+      bufferMs,
+      targetMs: this.targetMs,
+      jitterMs: Math.round(this.jitterMs * 10) / 10,
+      underruns: m.underruns,
+      raptorqRepairs: this.raptorqRepairs,
+      lostUnits: this.lostUnits,
+      playedFrames: m.played,
+      playingPtsSamples: m.playingPts ?? 0,
+      kbpsIn: this.kbpsIn,
+      isUnreliableUdp: this.activeTransport?.isUnreliableUdp ?? false,
+    });
+  }
+
+  private setState(next: PlayerState): void {
+    if (this.state === next) return;
+    this.state = next;
+    this.listeners.state?.(next);
+  }
+}
+
+export function transportOrder(pref: TransportPreference): TransportKind[] {
+  if (pref === 'webtransport') return ['webtransport'];
+  if (pref === 'webrtc-udp') return ['webrtc-udp'];
+  if (pref === 'll-hls') return ['ll-hls'];
+  // Lowest-latency ladder: QUIC UDP -> WebRTC Unreliable DataChannel UDP -> Custom LL-HLS
+  return ['webtransport', 'webrtc-udp', 'll-hls'];
+}

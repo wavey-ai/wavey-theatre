@@ -1,0 +1,220 @@
+// Unreliable WebRTC DataChannel UDP transport (`ordered: false, maxRetransmits: 0`).
+// Delivers raw Needletail AEP1/RQD2 datagrams over DTLS/SCTP/ICE UDP with zero
+// head-of-line blocking — works in Safari, Firefox, and Chromium when WebTransport is unavailable.
+
+import { Aep1Reassembler, subscriptionMessage, type FecDecoder } from '../aep1';
+import { payloadKindToCodec, type EncodedAudioUnit, type MediaTransport, type TransportSink } from './transport';
+
+export interface WebRtcUdpConfig {
+  /** WHEP-compatible SDP signaling URL (`POST` offer SDP -> `201`/`200` answer SDP). */
+  url: string;
+  iceServers?: RTCIceServer[];
+  channelLabel?: string;
+  aep1SessionId?: string;
+  edgeTicket?: string;
+  fec?: FecDecoder;
+  sink: TransportSink;
+  RTCPeerConnectionCtor?: typeof RTCPeerConnection;
+  fetchImpl?: typeof fetch;
+  connectTimeoutMs?: number;
+  idleFailMs?: number;
+  now?: () => number;
+}
+
+export class WebRtcUdpLane implements MediaTransport {
+  readonly kind = 'webrtc-udp' as const;
+  readonly isUnreliableUdp = true;
+  private readonly cfg: WebRtcUdpConfig;
+  private readonly reassembler: Aep1Reassembler;
+  private readonly now: () => number;
+  private pc: RTCPeerConnection | undefined;
+  private dc: RTCDataChannel | undefined;
+  private stopped = false;
+  private gotMedia = false;
+  private lastArrival: number | undefined;
+  private lastDatagramAt = 0;
+  private timers: ReturnType<typeof setInterval>[] = [];
+
+  constructor(cfg: WebRtcUdpConfig) {
+    this.cfg = cfg;
+    this.now = cfg.now ?? (() => performance.now());
+    this.reassembler = new Aep1Reassembler({
+      ...(cfg.aep1SessionId ? { sessionId: cfg.aep1SessionId } : {}),
+      ...(cfg.fec ? { fec: cfg.fec } : {}),
+    });
+  }
+
+  async start(): Promise<void> {
+    const PC = this.cfg.RTCPeerConnectionCtor ?? (globalThis as { RTCPeerConnection?: typeof RTCPeerConnection }).RTCPeerConnection;
+    if (!PC) throw new Error('RTCPeerConnection is not supported in this browser');
+    const fetchFn = this.cfg.fetchImpl ?? globalThis.fetch.bind(globalThis);
+
+    const pc = new PC({
+      iceServers: this.cfg.iceServers ?? [{ urls: 'stun:stun.cloudflare.com:3478' }],
+    });
+    this.pc = pc;
+
+    // Crucial for lowest-latency UDP semantics: unordered + zero retransmits = zero head-of-line blocking.
+    const dc = pc.createDataChannel(this.cfg.channelLabel ?? 'wavey-aep1', {
+      ordered: false,
+      maxRetransmits: 0,
+    });
+    dc.binaryType = 'arraybuffer';
+    this.dc = dc;
+
+    const timeoutMs = this.cfg.connectTimeoutMs ?? 5000;
+    const channelOpen = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`WebRTC UDP DataChannel did not open within ${timeoutMs} ms`)), timeoutMs);
+      dc.onopen = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      dc.onerror = () => {
+        clearTimeout(timer);
+        reject(new Error('WebRTC UDP DataChannel error during open'));
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          clearTimeout(timer);
+          reject(new Error(`WebRTC peer connection ${pc.connectionState}`));
+        }
+      };
+    });
+
+    dc.onmessage = (ev: MessageEvent) => this.handleMessage(ev.data);
+    dc.onclose = () => this.fail('WebRTC UDP DataChannel closed');
+
+    // Create SDP offer and gather ICE candidates (capped wait so signaling stays snappy)
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await waitForIceGathering(pc, 750);
+
+    const localSdp = pc.localDescription?.sdp ?? offer.sdp ?? '';
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/sdp',
+      Accept: 'application/sdp',
+    };
+    if (this.cfg.edgeTicket) {
+      headers['Authorization'] = `Bearer ${this.cfg.edgeTicket}`;
+    }
+
+    const res = await fetchFn(this.cfg.url, {
+      method: 'POST',
+      headers,
+      body: localSdp,
+    });
+    if (!res.ok) {
+      this.stop();
+      throw new Error(`WebRTC WHEP signaling refused with HTTP ${res.status}`);
+    }
+    const answerSdp = await res.text();
+    await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+    await channelOpen;
+
+    if (this.stopped) return;
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
+        this.fail(`WebRTC peer connection ${pc.connectionState}`);
+      }
+    };
+
+    this.sendSubscribe();
+    this.lastDatagramAt = this.now();
+    this.timers.push(
+      setInterval(() => {
+        if (!this.gotMedia) this.sendSubscribe();
+      }, 400),
+      setInterval(() => {
+        const idle = this.now() - this.lastDatagramAt;
+        if (idle > (this.cfg.idleFailMs ?? 3500)) {
+          this.fail(`WebRTC UDP idle for ${Math.round(idle)} ms`);
+        }
+      }, 500),
+    );
+  }
+
+  private sendSubscribe(): void {
+    if (!this.dc || this.dc.readyState !== 'open' || this.stopped) return;
+    try {
+      const msg = subscriptionMessage(this.cfg.aep1SessionId, this.cfg.edgeTicket);
+      this.dc.send(msg.buffer.slice(msg.byteOffset, msg.byteOffset + msg.byteLength) as ArrayBuffer);
+    } catch {
+      // retried until media arrives
+    }
+  }
+
+  private handleMessage(data: unknown): void {
+    if (this.stopped) return;
+    let bytes: Uint8Array;
+    if (data instanceof ArrayBuffer) {
+      bytes = new Uint8Array(data);
+    } else if (ArrayBuffer.isView(data)) {
+      bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    } else {
+      return;
+    }
+
+    this.lastDatagramAt = this.now();
+    const epochs = this.reassembler.push(bytes);
+    if (epochs.length === 0) return;
+    this.gotMedia = true;
+
+    const units: EncodedAudioUnit[] = epochs.map((ep) => ({
+      codec: payloadKindToCodec(ep.payloadKind, ep.frameCount, ep.sampleRate),
+      data: ep.payload,
+      sampleRate: ep.sampleRate,
+      channels: ep.channels === 1 ? 1 : 2,
+      frames: ep.frameCount,
+      pcmFormat: ep.sampleFormat,
+      ...(ep.publishedMs !== undefined ? { publishedMs: ep.publishedMs } : {}),
+      ptsSamples: Number(ep.ptsSamples),
+      repaired: ep.repaired,
+    }));
+
+    const t = this.now();
+    if (this.lastArrival !== undefined) this.cfg.sink.onArrivalGap(t - this.lastArrival);
+    this.lastArrival = t;
+    this.cfg.sink.onUnits(units, {
+      bytes: bytes.byteLength,
+      raptorqRepairs: this.reassembler.stats.raptorqRepairs,
+    });
+  }
+
+  private fail(message: string): void {
+    if (this.stopped) return;
+    this.stop();
+    this.cfg.sink.onFailure({ kind: 'unavailable', message, recoverable: false });
+  }
+
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    for (const t of this.timers) clearInterval(t);
+    this.timers = [];
+    try {
+      this.dc?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      this.pc?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function waitForIceGathering(pc: RTCPeerConnection, maxWaitMs: number): Promise<void> {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, maxWaitMs);
+    const onState = () => {
+      if (pc.iceGatheringState === 'complete') {
+        clearTimeout(timer);
+        pc.removeEventListener('icegatheringstatechange', onState);
+        resolve();
+      }
+    };
+    pc.addEventListener('icegatheringstatechange', onState);
+  });
+}
