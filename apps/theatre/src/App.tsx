@@ -25,6 +25,9 @@ interface ProgrammeBootstrap {
   requestedId: string;
   id: string;
   name: string;
+  title?: string;
+  category?: string;
+  visibility?: string;
   meshStreamId: string;
   codec: string;
   frameUs: number;
@@ -386,17 +389,20 @@ export function App() {
       : chosenRefCodec === 'flac'
         ? '2001'
         : '3001';
-    const codec: CodecKind = isCustomProgramme
-      ? ((programmeInfo?.codec as CodecKind | undefined) ?? chosenRefCodec)
-      : chosenRefCodec;
-    const frameUs = isCustomProgramme ? (programmeInfo?.frameUs ?? 1_000) : 1_000;
+    const isVideoStream = isCustomProgramme && programmeInfo?.category === 'video';
+    const codec: CodecKind = isVideoStream
+      ? 'aac'
+      : isCustomProgramme
+        ? ((programmeInfo?.codec as CodecKind | undefined) ?? chosenRefCodec)
+        : chosenRefCodec;
+    const frameUs = isVideoStream ? 21_333 : isCustomProgramme ? (programmeInfo?.frameUs ?? 1_000) : 1_000;
     const edgeOrigin = targetEdge?.origin ?? edgeRouterUrl;
     const tQuery = ticket.trim() ? `?t=${encodeURIComponent(ticket.trim())}` : '';
 
     try {
       const opusWasm = codec === 'opus-custom' || codec === 'opus' ? await loadSoundKitOpusWasm() : undefined;
       const flacWasm = codec === 'flac' ? await loadSoundKitFlacWasm() : undefined;
-      if (activeTransport === 'll-hls') {
+      if (activeTransport === 'll-hls' || (isVideoStream && activeTransport === 'auto')) {
         await engineRef.current.connectDirectLlHls(
           `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/stream.m3u8${tQuery}`,
           {
@@ -404,8 +410,8 @@ export function App() {
             sampleRate: 48_000,
             channels: 2,
             frameUs,
-            mode: 'tail',
-            tailParts: frameUs <= 2_500 ? 45 : Math.max(2, Math.round(50_000 / frameUs)),
+            mode: isVideoStream ? 'parts' : 'tail',
+            ...(isVideoStream ? {} : { tailParts: frameUs <= 2_500 ? 45 : Math.max(2, Math.round(50_000 / frameUs)) }),
             ...(opusWasm ? { opusWasm } : {}),
             ...(flacWasm ? { flacWasm } : {}),
             ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region } : {}),
