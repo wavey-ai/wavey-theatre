@@ -74,20 +74,27 @@ input {
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
-  padding: 18px 28px 24px;
+  padding: 0;
+  background: #030306;
 }
 
-/* ---------- Minimal Top Header ---------- */
+/* ---------- Subtle Grounded Header Region ---------- */
 
 .theatre-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  max-width: 1320px;
   width: 100%;
-  margin: 0 auto 18px;
-  min-height: 32px;
+  height: 44px;
+  padding: 0 22px;
+  background: rgba(11, 12, 19, 0.84);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
 }
 
 .theatre-brand {
@@ -150,29 +157,27 @@ input {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
-  padding: 0 11px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.025);
-  border: 1px solid var(--border);
-  color: var(--text-2);
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 5px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-3);
   font-size: 12px;
   font-weight: 500;
   text-decoration: none;
   cursor: pointer;
-  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
 }
 
 .icon-pill:hover {
   color: var(--text);
-  border-color: var(--border-strong);
-  background: rgba(255, 255, 255, 0.045);
+  background: rgba(255, 255, 255, 0.04);
 }
 
 .icon-pill.active {
-  color: var(--text);
-  border-color: var(--pink-line);
-  background: var(--pink-soft);
+  color: var(--pink);
+  background: rgba(255, 37, 130, 0.08);
 }
 
 .codec-switch {
@@ -207,47 +212,34 @@ input {
   color: var(--text);
 }
 
-/* ---------- Main Widescreen Stage ---------- */
+/* ---------- Full-Bleed Widescreen Cinema Stage ---------- */
 
 .theatre-main {
   flex: 1;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  justify-content: center;
   width: 100%;
-  max-width: 1320px;
-  margin: 0 auto;
+  min-height: 0;
 }
 
 .screen-frame {
   position: relative;
+  flex: 1;
   width: 100%;
-  aspect-ratio: 16 / 9;
-  max-height: calc(100dvh - 120px);
-  border-radius: 10px;
+  min-height: calc(100dvh - 44px);
   overflow: hidden;
   background:
-    radial-gradient(55% 60% at 50% 50%, rgba(255, 37, 130, 0.055), rgba(5, 5, 8, 0.96) 72%),
-    #040407;
-  border: 1px solid var(--border);
-  box-shadow:
-    0 30px 90px rgba(0, 0, 0, 0.85),
-    0 0 0 1px rgba(255, 37, 130, 0.04) inset;
-  transition: border-color 0.25s ease, box-shadow 0.25s ease;
+    radial-gradient(60% 55% at 50% 48%, rgba(255, 37, 130, 0.055), rgba(3, 3, 6, 0.98) 72%),
+    #020204;
 }
 
 .screen-frame.live {
-  border-color: rgba(255, 37, 130, 0.22);
-  box-shadow:
-    0 32px 100px rgba(0, 0, 0, 0.9),
-    0 0 60px rgba(255, 37, 130, 0.07);
+  background: #020204;
 }
 
 .screen-frame:fullscreen {
-  max-height: 100vh;
-  border-radius: 0;
-  border: 0;
+  min-height: 100vh;
+  height: 100vh;
 }
 
 .stage-canvas {
@@ -255,6 +247,7 @@ input {
   inset: 0;
   width: 100%;
   height: 100%;
+  object-fit: contain;
   display: block;
 }
 
@@ -300,7 +293,7 @@ input {
   letter-spacing: 0.04em;
 }
 
-/* Floating subtle bottom transport bar inside widescreen frame */
+/* Floating subtle bottom transport bar across widescreen cinema viewport */
 .transport-bar {
   position: absolute;
   left: 0;
@@ -310,10 +303,19 @@ input {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  padding: 28px 18px 14px;
-  background: linear-gradient(180deg, transparent 0%, rgba(5, 5, 8, 0.86) 72%, rgba(5, 5, 8, 0.96) 100%);
-  opacity: 0.94;
-  transition: opacity 0.2s ease;
+  padding: 46px 28px 18px;
+  background: linear-gradient(180deg, transparent 0%, rgba(3, 3, 6, 0.72) 58%, rgba(3, 3, 6, 0.94) 100%);
+  opacity: 0.95;
+  transition: opacity 0.22s ease;
+}
+
+.screen-frame.live .transport-bar {
+  opacity: 0;
+}
+
+.screen-frame.live:hover .transport-bar,
+.screen-frame.live:focus-within .transport-bar {
+  opacity: 1;
 }
 
 .transport-group {
@@ -436,16 +438,21 @@ input {
   width: 100%;
   max-width: 1320px;
   margin: 0 auto;
+  padding: 24px 28px 40px;
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 16px;
 }
 
 @media (max-width: 900px) {
-  .theatre-root {
-    padding: 14px 14px 20px;
+  .theatre-header {
+    padding: 0 14px;
+  }
+  .transport-bar {
+    padding: 36px 14px 14px;
   }
   .signal-view {
+    padding: 16px 14px 28px;
     grid-template-columns: 1fr;
   }
   .edge-whisper,

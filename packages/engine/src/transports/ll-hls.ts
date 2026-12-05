@@ -290,11 +290,20 @@ export class CustomLlHlsLane implements MediaTransport {
       (this.cfg.mode !== 'parts' && playlist.partTargetS <= 0.005 && !playlist.mapUri);
 
     if (useTail) {
-      // Extract real part sequence number from the latest part URI (e.g. part97240.bin -> 97240)
-      // or let the first /tail request snap cleanly to the live edge.
-      const lastPart = parts[parts.length - 1];
-      const seqMatch = lastPart?.uri.match(/part(\d+)\./);
-      this.tailSeq = seqMatch ? Number(seqMatch[1]) : null;
+      // Extract real part sequence number from the latest part URI (e.g. part97240.bin -> 97240).
+      // For fMP4 video streams, snap to one part before the newest keyframe (INDEPENDENT=YES) so video decodes immediately!
+      let anchorPart = parts[parts.length - 1];
+      if (playlist.mapUri) {
+        for (let i = parts.length - 1; i >= Math.max(0, parts.length - 30); i--) {
+          if (parts[i]!.independent) {
+            anchorPart = parts[i];
+            break;
+          }
+        }
+      }
+      const seqMatch = anchorPart?.uri.match(/part(\d+)\./);
+      const seqNum = seqMatch ? Number(seqMatch[1]) : null;
+      this.tailSeq = seqNum !== null ? (playlist.mapUri && seqNum > 0 ? seqNum - 1 : seqNum) : null;
       void this.tailLoop(playlist.partTargetS);
     } else {
       // Start at the latest independent (keyframe) part near the live edge for instant join!
@@ -507,17 +516,39 @@ export class CustomLlHlsLane implements MediaTransport {
   }
 
   private async fetchAndEmitParts(parts: HlsPart[], partTargetS: number): Promise<void> {
+    // Pipeline up to 6 part fetches concurrently over HTTP/2 so RTT never starves high-FPS parts,
+    // while emitting decoded bytes strictly in sequence order.
+    const WINDOW = 6;
+    const inflight = new Map<number, Promise<{ res: Response; tStart: number } | null>>();
+    const launch = (idx: number) => {
+      const p = parts[idx]!;
+      if (p.gap) {
+        inflight.set(idx, Promise.resolve(null));
+        return;
+      }
+      const partUrl = resolvePartUrl(this.mediaPlaylistUrl, p.uri);
+      const tStart = this.now();
+      inflight.set(
+        idx,
+        this.fetchFn(partUrl, { signal: this.abort.signal }).then((res) => ({ res, tStart })),
+      );
+    };
+
+    for (let k = 0; k < Math.min(WINDOW, parts.length); k++) launch(k);
+
     for (let i = 0; i < parts.length; i++) {
       if (this.stopped) return;
+      if (i + WINDOW < parts.length) launch(i + WINDOW);
       const p = parts[i]!;
       this.cursor = { msn: p.msn, part: p.part + 1 };
       if (p.gap) {
         this.cfg.sink.onLoss(1);
         continue;
       }
-      const partUrl = resolvePartUrl(this.mediaPlaylistUrl, p.uri);
-      const tStart = this.now();
-      const res = await this.fetchFn(partUrl, { signal: this.abort.signal });
+      const settled = await inflight.get(i);
+      inflight.delete(i);
+      if (!settled) continue;
+      const { res, tStart } = settled;
       if (res.status === 410 || res.status === 429) this.handleEdgeControlStatus(res);
       if (!res.ok) {
         this.cfg.sink.onLoss(1);
