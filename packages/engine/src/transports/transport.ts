@@ -1,7 +1,7 @@
 // Unified MediaTransport interface implemented by WebTransport, WebRTC Unreliable UDP, and Custom LL-HLS.
 
 import type { AudioSampleFormat } from '../aep1';
-import type { CodecKind, TransportKind } from '../types';
+import type { AbrTelemetry, CodecKind, TransportKind } from '../types';
 import type { EncodedVideoUnit } from '../video/video-player';
 
 export interface EncodedAudioUnit {
@@ -36,6 +36,8 @@ export interface TransportSink {
   onFailure(failure: TransportFailure): void;
   onResync?(skipped: { parts: number; ms: number }): void;
   onAbrSwitch?(info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }): void;
+  onAbrState?(info: AbrTelemetry): void;
+  onServerDvrWindow?(seconds: number): void;
 }
 
 export interface MediaTransport {
@@ -44,6 +46,9 @@ export interface MediaTransport {
   start(): Promise<void>;
   stop(): void;
   resync?(): void;
+  seekBehindLive?(secondsBehind: number): Promise<boolean>;
+  returnToLive?(): void;
+  setManualVariant?(index: number | null): Promise<void>;
 }
 
 export function parseAlternatesHeader(headers: Headers): string[] {

@@ -21,9 +21,11 @@ import { WebRtcUdpLane } from './transports/webrtc-udp';
 import { WebTransportLane } from './transports/webtransport';
 import { WaveyVideoPlayer, type EncodedVideoUnit } from './video/video-player';
 import type {
+  AbrTelemetry,
   AudioMeterFrame,
   BufferProfile,
   CodecKind,
+  DvrTelemetry,
   EdgeCandidate,
   ListenSession,
   PlayerState,
@@ -117,6 +119,34 @@ export const BUFFER_RECIPES: Readonly<Record<BufferProfile, BufferRecipeSpec>> =
   },
 };
 
+export const MAX_DVR_WINDOW_SEC = 30;
+
+interface BackCacheEntry {
+  atMs: number;
+  durationMs: number;
+  audioUnits: EncodedAudioUnit[];
+  videoUnits: EncodedVideoUnit[];
+  hasKeyframe: boolean;
+}
+
+interface DirectWebRtcRestoreSpec {
+  whepUrl: string;
+  hlsUrl: string;
+  edgeTicket?: string;
+  aep1SessionId?: string;
+  codec: CodecKind;
+  sampleRate: number;
+  channels: 1 | 2;
+  frameUs: number;
+  opusWasm?: OpusWasmModule;
+  flacWasm?: FlacWasmModule;
+  fetchImpl?: typeof fetch;
+  RTCPeerConnectionCtor?: typeof RTCPeerConnection;
+  edgeNode?: string;
+  edgeRegion?: string;
+  edgeSite?: string;
+}
+
 export class WaveyPlayerEngine {
   private listeners: EngineListeners = {};
   private ctx: AudioContext | undefined;
@@ -155,6 +185,20 @@ export class WaveyPlayerEngine {
   private currentChannels: 1 | 2 = 2;
   private currentFrameUs = 10_000;
   private currentBitrateKbps = 0;
+
+  // 30-second rolling back-cache & dynamic LL-HLS timeshift state
+  private backCache: BackCacheEntry[] = [];
+  private serverDvrWindowSec = 0;
+  private dvrMode: 'live' | 'cache' | 'server-hls' = 'live';
+  private dvrBehindSec = 0;
+  private dynamicHlsActive = false;
+  private dvrCacheCursor = 0;
+  private dvrAnchorWallMs = 0;
+  private dvrAnchorEntryMs = 0;
+  private dvrPacerTimer: ReturnType<typeof setInterval> | undefined;
+  private directRtcSpec: DirectWebRtcRestoreSpec | undefined;
+  private activeConnectCfg: ConnectConfig | undefined;
+  private abrState: AbrTelemetry | undefined;
 
   on(listeners: EngineListeners): () => void {
     this.listeners = { ...this.listeners, ...listeners };
@@ -223,10 +267,321 @@ export class WaveyPlayerEngine {
   }
 
   resync(): void {
+    if (this.dvrMode !== 'live' || this.dynamicHlsActive) {
+      void this.returnToLive();
+      return;
+    }
     this.activeTransport?.resync?.();
     this.videoPlayer?.requestKeyframeSync();
     const keepFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
     this.worklet?.port.postMessage({ t: 'trim', keep: keepFrames });
+  }
+
+  /** Selects a manual ABR rendition index (0..N-1) or null to restore Auto ABR. */
+  async setAbrVariant(index: number | null): Promise<void> {
+    if (!this.activeTransport?.setManualVariant) return;
+    await this.activeTransport.setManualVariant(index);
+  }
+
+  /** Returns current 30-second rolling back-cache / DVR scrub state. */
+  getDvrTelemetry(): DvrTelemetry {
+    const cacheSec = this.getClientCacheSeconds();
+    const availableSec = Math.min(MAX_DVR_WINDOW_SEC, Math.max(cacheSec, this.serverDvrWindowSec));
+    let behindLiveSec = 0;
+    if (this.dvrMode === 'server-hls') {
+      behindLiveSec = Math.min(availableSec, this.dvrBehindSec);
+    } else if (this.dvrMode === 'cache') {
+      const cur = this.backCache[this.dvrCacheCursor];
+      const latest = this.backCache[this.backCache.length - 1];
+      if (cur && latest) {
+        behindLiveSec = Math.max(0, Math.min(MAX_DVR_WINDOW_SEC, (latest.atMs - cur.atMs) / 1000));
+      } else {
+        behindLiveSec = this.dvrBehindSec;
+      }
+    }
+    return {
+      maxWindowSec: MAX_DVR_WINDOW_SEC,
+      availableSec: Math.round(availableSec * 10) / 10,
+      behindLiveSec: Math.round(behindLiveSec * 10) / 10,
+      timeshifted: this.dvrMode !== 'live',
+      dynamicHlsActive: this.dynamicHlsActive,
+    };
+  }
+
+  /**
+   * Seeks backward into the 30-second rolling back-cache (or server HLS DVR playlist).
+   * If currently on a live UDP lane (WebRTC UDP / WebTransport), dynamically switches into
+   * LL-HLS mode for timeshift while maintaining the rolling cache, then restores live UDP on returnToLive().
+   */
+  async seekBehindLive(secondsBehind: number): Promise<void> {
+    const clamped = Math.max(0, Math.min(MAX_DVR_WINDOW_SEC, secondsBehind));
+    if (clamped < 0.5) {
+      await this.returnToLive();
+      return;
+    }
+
+    // Dynamic UDP -> LL-HLS switch when scrubbing behind live on a live UDP audio lane!
+    if (this.activeTransport && this.activeTransport.kind !== 'll-hls' && !this.loopbackTimer) {
+      await this.switchToDynamicHlsForTimeshift();
+    }
+
+    const cacheSec = this.getClientCacheSeconds();
+    const preferServerHls =
+      this.activeTransport?.kind === 'll-hls' &&
+      this.serverDvrWindowSec >= 2 &&
+      (clamped > cacheSec + 0.5 || this.backCache.length === 0);
+
+    if (preferServerHls && this.activeTransport?.seekBehindLive) {
+      this.stopCacheDvrPacer();
+      this.resetPlayoutForSeek();
+      const handled = await this.activeTransport.seekBehindLive(clamped);
+      if (handled) {
+        this.dvrMode = 'server-hls';
+        this.dvrBehindSec = Math.min(clamped, Math.min(MAX_DVR_WINDOW_SEC, this.serverDvrWindowSec));
+        return;
+      }
+    }
+
+    // Instant zero-wait scrub inside our 30-second rolling back-cache!
+    if (this.backCache.length === 0) return;
+    const latestAt = this.backCache[this.backCache.length - 1]!.atMs;
+    const targetAt = latestAt - clamped * 1000;
+
+    let startIdx = 0;
+    for (let i = this.backCache.length - 1; i >= 0; i--) {
+      if (this.backCache[i]!.atMs <= targetAt) {
+        startIdx = i;
+        break;
+      }
+    }
+
+    // If video units exist in the back-cache, align backward to the nearest keyframe so H.264 decodes cleanly!
+    const hasVideoCache = this.backCache.some((e) => e.videoUnits.length > 0);
+    if (hasVideoCache) {
+      for (let i = startIdx; i >= 0; i--) {
+        if (this.backCache[i]!.hasKeyframe) {
+          startIdx = i;
+          break;
+        }
+      }
+    }
+
+    this.dvrMode = 'cache';
+    this.dvrBehindSec = Math.max(0, Math.min(MAX_DVR_WINDOW_SEC, (latestAt - this.backCache[startIdx]!.atMs) / 1000));
+    this.dvrCacheCursor = startIdx;
+    this.dvrAnchorWallMs = Date.now();
+    this.dvrAnchorEntryMs = this.backCache[startIdx]!.atMs;
+    this.resetPlayoutForSeek();
+    this.startCacheDvrPacer();
+  }
+
+  /** Exits timeshift, snaps back to the live edge, and restores live WebRTC UDP if dynamically switched to LL-HLS. */
+  async returnToLive(): Promise<void> {
+    this.stopCacheDvrPacer();
+    const wasServerDvr = this.dvrMode === 'server-hls';
+    this.dvrMode = 'live';
+    this.dvrBehindSec = 0;
+    this.resetPlayoutForSeek();
+
+    if (this.dynamicHlsActive) {
+      this.dynamicHlsActive = false;
+      await this.restoreLiveUdpFromDynamicHls();
+      return;
+    }
+
+    if (wasServerDvr && this.activeTransport?.returnToLive) {
+      this.activeTransport.returnToLive();
+    } else {
+      this.activeTransport?.resync?.();
+    }
+  }
+
+  private getClientCacheSeconds(): number {
+    if (this.backCache.length < 2) return 0;
+    const spanMs = this.backCache[this.backCache.length - 1]!.atMs - this.backCache[0]!.atMs;
+    return Math.max(0, Math.min(MAX_DVR_WINDOW_SEC, spanMs / 1000));
+  }
+
+  private resetPlayoutForSeek(): void {
+    this.lastAudioPtsSamples = null;
+    this.pushBatchCh = [];
+    this.pushBatchFrames = 0;
+    this.pushBatchPubMs = undefined;
+    this.pushBatchPts = undefined;
+    this.worklet?.port.postMessage({ t: 'reset' });
+    this.videoPlayer?.resetForSeek();
+  }
+
+  private stopCacheDvrPacer(): void {
+    if (this.dvrPacerTimer) {
+      clearInterval(this.dvrPacerTimer);
+      this.dvrPacerTimer = undefined;
+    }
+  }
+
+  private startCacheDvrPacer(): void {
+    this.stopCacheDvrPacer();
+    const LEAD_MS = 220;
+    const pump = () => {
+      if (this.dvrMode !== 'cache') {
+        this.stopCacheDvrPacer();
+        return;
+      }
+      const targetEntryMs = this.dvrAnchorEntryMs + (Date.now() - this.dvrAnchorWallMs) + LEAD_MS;
+      let emitted = 0;
+      while (this.dvrCacheCursor < this.backCache.length && emitted < 48) {
+        const entry = this.backCache[this.dvrCacheCursor]!;
+        if (entry.atMs > targetEntryMs) break;
+        this.dvrCacheCursor += 1;
+        emitted += 1;
+        if (entry.videoUnits.length > 0) {
+          const vp = this.ensureVideoPlayer();
+          for (const u of entry.videoUnits) vp.push(u);
+        }
+        if (entry.audioUnits.length > 0) {
+          this.decodeAndEnqueueAudioUnits(entry.audioUnits);
+        }
+      }
+      // If playback caught right up to the live tail, snap cleanly back to live!
+      if (this.dvrCacheCursor >= this.backCache.length && Date.now() - this.dvrAnchorWallMs > 800) {
+        const latest = this.backCache[this.backCache.length - 1];
+        if (!latest || targetEntryMs - LEAD_MS >= latest.atMs - 150) {
+          void this.returnToLive();
+        }
+      }
+    };
+    pump();
+    this.dvrPacerTimer = setInterval(pump, 20);
+  }
+
+  private async switchToDynamicHlsForTimeshift(): Promise<void> {
+    const hlsUrl = this.directRtcSpec?.hlsUrl ?? this.activeEdge?.lanes.hls?.url;
+    if (!hlsUrl) return;
+    const prevTransport = this.activeTransport;
+    const fetchImpl = this.directRtcSpec?.fetchImpl ?? this.activeConnectCfg?.fetchImpl;
+    const lane = new CustomLlHlsLane({
+      url: hlsUrl,
+      codec: this.currentCodec,
+      sampleRate: this.currentSampleRate,
+      channels: this.currentChannels,
+      frameUs: this.currentFrameUs,
+      mode: 'tail',
+      tailParts: this.currentFrameUs <= 2_500 ? 45 : Math.max(2, Math.round(50_000 / this.currentFrameUs)),
+      ...(fetchImpl ? { fetchImpl } : {}),
+      sink: this.makeDirectSink(),
+    });
+    try {
+      prevTransport?.stop();
+      this.activeTransport = lane;
+      this.dynamicHlsActive = true;
+      this.targetMs = this.recipeInitMs('ll-hls');
+      this.pushRecipeToWorklet();
+      await lane.start();
+      this.listeners.edgeSwitch?.({
+        ...(this.activeEdge?.node ? { from: this.activeEdge.node } : {}),
+        to: this.activeEdge?.node ?? 'edge',
+        transport: 'll-hls',
+        reason: 'timeshift-dynamic-hls',
+      });
+    } catch {
+      // Keep playing from client 30s back-cache even if LL-HLS handoff transiently fails
+      this.dynamicHlsActive = true;
+    }
+  }
+
+  private async restoreLiveUdpFromDynamicHls(): Promise<void> {
+    if (this.directRtcSpec) {
+      const spec = this.directRtcSpec;
+      const prev = this.activeTransport;
+      const lane = new WebRtcUdpLane({
+        url: spec.whepUrl,
+        ...(spec.edgeTicket ? { edgeTicket: spec.edgeTicket } : {}),
+        ...(spec.aep1SessionId ? { aep1SessionId: spec.aep1SessionId } : {}),
+        ...(spec.fetchImpl ? { fetchImpl: spec.fetchImpl } : {}),
+        ...(spec.RTCPeerConnectionCtor ? { RTCPeerConnectionCtor: spec.RTCPeerConnectionCtor } : {}),
+        sink: this.makeDirectSink(),
+      });
+      try {
+        prev?.stop();
+        this.targetMs = this.recipeInitMs('webrtc-udp');
+        this.pushRecipeToWorklet();
+        this.activeTransport = lane;
+        await lane.start();
+        this.listeners.edgeSwitch?.({
+          ...(this.activeEdge?.node ? { from: this.activeEdge.node } : {}),
+          to: this.activeEdge?.node ?? 'edge',
+          transport: 'webrtc-udp',
+          reason: 'return-to-live-udp',
+        });
+      } catch {
+        // Fallback: stay on live-edge LL-HLS if UDP reconnect fails
+        this.activeTransport?.resync?.();
+      }
+      return;
+    }
+
+    if (this.activeEdge && this.activeConnectCfg) {
+      const prev = this.activeTransport;
+      const preferred = this.activeEdge.lanes.rtc ? 'webrtc-udp' : this.activeEdge.lanes.wt ? 'webtransport' : null;
+      if (preferred) {
+        const lane = this.buildTransport(preferred, this.activeEdge, this.activeConnectCfg);
+        if (lane) {
+          try {
+            prev?.stop();
+            this.targetMs = this.recipeInitMs(preferred);
+            this.pushRecipeToWorklet();
+            this.activeTransport = lane;
+            await lane.start();
+            return;
+          } catch {
+            // stay on live LL-HLS
+          }
+        }
+      }
+    }
+    this.activeTransport?.resync?.();
+  }
+
+  private recordBackCache(audioUnits: EncodedAudioUnit[], videoUnits: EncodedVideoUnit[]): void {
+    if (this.dvrMode === 'server-hls') return;
+    const now = Date.now();
+    let durationMs = 0;
+    for (const u of audioUnits) {
+      durationMs += (u.frames * 1000) / Math.max(1, u.sampleRate);
+    }
+    if (durationMs === 0 && videoUnits.length > 0) {
+      for (const v of videoUnits) {
+        durationMs += (v.durationUs ?? 40_000) / 1000;
+      }
+    }
+    const hasKeyframe = videoUnits.some((v) => v.isKeyframe);
+    // Coalesce back-to-back video+audio arrivals from the same fMP4 part (within 6ms) into one entry
+    const tail = this.backCache[this.backCache.length - 1];
+    if (tail && now - tail.atMs <= 6 && ((audioUnits.length > 0 && tail.audioUnits.length === 0) || (videoUnits.length > 0 && tail.videoUnits.length === 0))) {
+      if (audioUnits.length > 0) tail.audioUnits.push(...audioUnits);
+      if (videoUnits.length > 0) tail.videoUnits.push(...videoUnits);
+      if (hasKeyframe) tail.hasKeyframe = true;
+      tail.durationMs = Math.max(tail.durationMs, durationMs);
+    } else {
+      this.backCache.push({
+        atMs: now,
+        durationMs,
+        audioUnits: audioUnits.slice(),
+        videoUnits: videoUnits.slice(),
+        hasKeyframe,
+      });
+    }
+
+    // Evict entries older than 32 seconds (2s safety margin past 30s window)
+    const cutoff = now - (MAX_DVR_WINDOW_SEC + 2) * 1000;
+    let evicted = 0;
+    while (this.backCache.length > 1 && this.backCache[0]!.atMs < cutoff) {
+      this.backCache.shift();
+      evicted += 1;
+    }
+    if (evicted > 0 && this.dvrMode === 'cache') {
+      this.dvrCacheCursor = Math.max(0, this.dvrCacheCursor - evicted);
+    }
   }
 
   /** Direct connection to a custom LL-HLS playlist URL (video + audio fMP4 or SoundKit), bypassing /v1/listen. */
@@ -289,6 +644,7 @@ export class WaveyPlayerEngine {
   async connectDirectWebRtcUdp(
     whepUrl: string,
     opts: {
+      fallbackHlsUrl?: string;
       edgeTicket?: string;
       aep1SessionId?: string;
       codec?: CodecKind;
@@ -319,8 +675,30 @@ export class WaveyPlayerEngine {
       site: opts.edgeSite ?? 'WebRTC UDP Direct',
       distance_km: 0,
       load: 0,
-      lanes: { rtc: { url: whepUrl } },
+      lanes: {
+        rtc: { url: whepUrl },
+        ...(opts.fallbackHlsUrl ? { hls: { url: opts.fallbackHlsUrl } } : {}),
+      },
     };
+    if (opts.fallbackHlsUrl) {
+      this.directRtcSpec = {
+        whepUrl,
+        hlsUrl: opts.fallbackHlsUrl,
+        codec: this.currentCodec,
+        sampleRate: this.currentSampleRate,
+        channels: this.currentChannels,
+        frameUs: this.currentFrameUs,
+        ...(opts.edgeTicket ? { edgeTicket: opts.edgeTicket } : {}),
+        ...(opts.aep1SessionId ? { aep1SessionId: opts.aep1SessionId } : {}),
+        ...(opts.opusWasm ? { opusWasm: opts.opusWasm } : {}),
+        ...(opts.flacWasm ? { flacWasm: opts.flacWasm } : {}),
+        ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+        ...(opts.RTCPeerConnectionCtor ? { RTCPeerConnectionCtor: opts.RTCPeerConnectionCtor } : {}),
+        ...(opts.edgeNode ? { edgeNode: opts.edgeNode } : {}),
+        ...(opts.edgeRegion ? { edgeRegion: opts.edgeRegion } : {}),
+        ...(opts.edgeSite ? { edgeSite: opts.edgeSite } : {}),
+      };
+    }
 
     await this.setupAudioPipeline(opts.opusWasm, opts.flacWasm);
     this.ensureVideoPlayer();
@@ -340,6 +718,7 @@ export class WaveyPlayerEngine {
   /** Connects to a live Wavey Cloud stream via POST /v1/listen and starts the lowest-latency transport available. */
   async connect(cfg: ConnectConfig): Promise<ListenSession> {
     this.stop();
+    this.activeConnectCfg = cfg;
     this.setState('connecting');
 
     const base = (cfg.apiUrl ?? 'https://api.wavey.io').replace(/\/+$/, '');
@@ -586,6 +965,16 @@ export class WaveyPlayerEngine {
   }
 
   stop(): void {
+    this.stopCacheDvrPacer();
+    this.backCache = [];
+    this.serverDvrWindowSec = 0;
+    this.dvrMode = 'live';
+    this.dvrBehindSec = 0;
+    this.dynamicHlsActive = false;
+    this.dvrCacheCursor = 0;
+    this.directRtcSpec = undefined;
+    this.activeConnectCfg = undefined;
+    this.abrState = undefined;
     if (this.loopbackTimer) {
       clearInterval(this.loopbackTimer);
       this.loopbackTimer = undefined;
@@ -742,6 +1131,12 @@ export class WaveyPlayerEngine {
         this.currentBitrateKbps = Math.round(info.toBandwidth / 1000);
         this.listeners.abrSwitch?.(info);
       },
+      onAbrState: (info: AbrTelemetry) => {
+        this.abrState = info;
+      },
+      onServerDvrWindow: (seconds: number) => {
+        this.serverDvrWindowSec = Math.max(0, Math.min(MAX_DVR_WINDOW_SEC, seconds));
+      },
       onFailure: (f: TransportFailure) => {
         this.listeners.error?.(new Error(`${f.kind}: ${f.message}`));
         if (!f.recoverable) this.setState('failed');
@@ -751,6 +1146,8 @@ export class WaveyPlayerEngine {
 
   private handleVideoUnits(units: EncodedVideoUnit[], meta: { bytes: number; needsKeyframe?: boolean }): void {
     this.bytesWindow += meta.bytes;
+    this.recordBackCache([], units);
+    if (this.dvrMode === 'cache') return;
     const vp = this.ensureVideoPlayer();
     if (meta.needsKeyframe) vp.requestKeyframeSync();
     for (const u of units) vp.push(u);
@@ -773,6 +1170,12 @@ export class WaveyPlayerEngine {
       onAbrSwitch: (info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }) => {
         this.currentBitrateKbps = Math.round(info.toBandwidth / 1000);
         this.listeners.abrSwitch?.(info);
+      },
+      onAbrState: (info: AbrTelemetry) => {
+        this.abrState = info;
+      },
+      onServerDvrWindow: (seconds: number) => {
+        this.serverDvrWindowSec = Math.max(0, Math.min(MAX_DVR_WINDOW_SEC, seconds));
       },
       onFailure: (f: TransportFailure) => {
         this.listeners.error?.(new Error(`${f.kind}: ${f.message}`));
@@ -921,6 +1324,12 @@ export class WaveyPlayerEngine {
       this.bytesWindowAt = now;
     }
     if (meta.raptorqRepairs !== undefined) this.raptorqRepairs = meta.raptorqRepairs;
+    this.recordBackCache(units, []);
+    if (this.dvrMode === 'cache') return;
+    this.decodeAndEnqueueAudioUnits(units);
+  }
+
+  private decodeAndEnqueueAudioUnits(units: EncodedAudioUnit[]): void {
     if (!this.decoder) return;
 
     for (const unit of units) {
@@ -994,6 +1403,8 @@ export class WaveyPlayerEngine {
       playingPtsSamples: m.playingPts ?? 0,
       kbpsIn: this.kbpsIn,
       isUnreliableUdp: this.activeTransport?.isUnreliableUdp ?? false,
+      dvr: this.getDvrTelemetry(),
+      ...(this.abrState ? { abr: this.abrState } : {}),
       ...(vStats && vStats.decodedFrames > 0 ? { video: vStats } : {}),
     });
   }

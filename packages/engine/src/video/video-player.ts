@@ -99,7 +99,21 @@ export class WaveyVideoPlayer {
   requestKeyframeSync(): void {
     this.waitingForKeyframe = true;
     this.basePtsUs = null;
+    this.lastAudioUs = null;
+    this.lastAudioAdvanceMs = 0;
     this.flushQueue();
+  }
+
+  /** Hard-resets the WebCodecs decoder & A/V clock anchor across timeline discontinuities (DVR seek / return to live). */
+  resetForSeek(): void {
+    this.requestKeyframeSync();
+    try {
+      this.decoder?.close();
+    } catch {
+      // ignore
+    }
+    this.decoder = null;
+    this.configuredKey = '';
   }
 
   /** Configures (if needed) and feeds one encoded video access unit to WebCodecs VideoDecoder. */

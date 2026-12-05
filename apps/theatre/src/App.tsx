@@ -209,7 +209,13 @@ export function App() {
   const [selectedEdges, setSelectedEdges] = useState<string[]>(initialPinned);
   const [volume, setVolume] = useState(0.9);
   const [muted, setMuted] = useState(false);
+  const [scrubPreviewBehind, setScrubPreviewBehind] = useState<number | null>(null);
+  const [mastheadOpen, setMastheadOpen] = useState(false);
+  const [versionsOpen, setVersionsOpen] = useState(false);
   const [error, setError] = useState('');
+  const scrubDraggingRef = useRef(false);
+  const mastheadTimerRef = useRef<number | null>(null);
+  const versionsWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const engine = new WaveyPlayerEngine();
@@ -288,6 +294,52 @@ export function App() {
       })
       .catch(() => undefined);
   }, [boot, edgeRouterUrl, programmeId]);
+
+  useEffect(() => {
+    if (!versionsOpen) return;
+    const onDown = (ev: MouseEvent) => {
+      if (versionsWrapRef.current && !versionsWrapRef.current.contains(ev.target as Node)) {
+        setVersionsOpen(false);
+      }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setVersionsOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [versionsOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (mastheadTimerRef.current !== null) window.clearTimeout(mastheadTimerRef.current);
+    };
+  }, []);
+
+  function revealMasthead(hold = false) {
+    if (mastheadTimerRef.current !== null) {
+      window.clearTimeout(mastheadTimerRef.current);
+      mastheadTimerRef.current = null;
+    }
+    setMastheadOpen(true);
+    if (!hold) {
+      mastheadTimerRef.current = window.setTimeout(() => {
+        setMastheadOpen(false);
+        mastheadTimerRef.current = null;
+      }, 2400);
+    }
+  }
+
+  function scheduleHideMasthead() {
+    if (mastheadTimerRef.current !== null) window.clearTimeout(mastheadTimerRef.current);
+    mastheadTimerRef.current = window.setTimeout(() => {
+      setMastheadOpen(false);
+      mastheadTimerRef.current = null;
+    }, 900);
+  }
 
   const nearestEdge = meshEdges.find((e) => e.healthy) ?? meshEdges[0];
   const activeEdgeDisplay =
@@ -424,9 +476,12 @@ export function App() {
     try {
       const opusWasm = codec === 'opus-custom' || codec === 'opus' ? await loadSoundKitOpusWasm() : undefined;
       const flacWasm = codec === 'flac' ? await loadSoundKitFlacWasm() : undefined;
+      const hlsPlaylistUrl = isVideoStream
+        ? `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/master.m3u8${tQuery}`
+        : `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/stream.m3u8${tQuery}`;
       if (activeTransport === 'll-hls' || (isVideoStream && activeTransport === 'auto')) {
         await engineRef.current.connectDirectLlHls(
-          `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/stream.m3u8${tQuery}`,
+          hlsPlaylistUrl,
           {
             codec,
             sampleRate: 48_000,
@@ -441,11 +496,13 @@ export function App() {
           },
         );
       } else {
-        // Real WebRTC Unreliable UDP DataChannel (UDP 19445) straight to the chosen edge!
+        // Real WebRTC Unreliable UDP DataChannel (UDP 19445) straight to the chosen edge,
+        // with dynamic LL-HLS fallback URL for 30-second timeshift scrubbing!
         try {
           await engineRef.current.connectDirectWebRtcUdp(
             `${edgeOrigin}/rtc/${encodeURIComponent(targetStream)}${tQuery}`,
             {
+              fallbackHlsUrl: hlsPlaylistUrl,
               ...(ticket.trim() ? { edgeTicket: ticket.trim() } : {}),
               codec,
               sampleRate: 48_000,
@@ -461,7 +518,7 @@ export function App() {
           // On 'auto', fall back seamlessly to Needletail LL-HLS if UDP 19445 is blocked by a strict firewall
           if (activeTransport === 'auto') {
             await engineRef.current.connectDirectLlHls(
-              `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/stream.m3u8${tQuery}`,
+              hlsPlaylistUrl,
               {
                 codec,
                 sampleRate: 48_000,
@@ -565,9 +622,90 @@ export function App() {
     }
   }
 
+  const dvr = telemetry?.dvr;
+  const dvrMax = dvr?.maxWindowSec ?? 30;
+  const dvrAvailable = dvr?.availableSec ?? 0;
+  const dvrBehind = scrubPreviewBehind ?? dvr?.behindLiveSec ?? 0;
+  const isTimeshifted = Boolean(dvr?.timeshifted) || dvrBehind >= 0.5;
+
+  function commitScrub(sliderVal: number) {
+    const rawBehind = Math.max(0, dvrMax - sliderVal);
+    const clampedBehind = Math.min(rawBehind, Math.max(0, dvrAvailable));
+    setScrubPreviewBehind(null);
+    if (clampedBehind < 0.5) {
+      void engineRef.current?.returnToLive();
+    } else {
+      void engineRef.current?.seekBehindLive(clampedBehind);
+    }
+  }
+
+  function handleScrubInput(sliderVal: number) {
+    const rawBehind = Math.max(0, dvrMax - sliderVal);
+    const clampedBehind = Math.min(rawBehind, Math.max(0, dvrAvailable));
+    setScrubPreviewBehind(clampedBehind);
+    if (!scrubDraggingRef.current) {
+      commitScrub(sliderVal);
+    }
+  }
+
+  function handleSelectQuality(raw: string) {
+    setVersionsOpen(false);
+    if (raw === 'auto') {
+      void engineRef.current?.setAbrVariant(null);
+    } else {
+      const idx = Number.parseInt(raw, 10);
+      if (Number.isFinite(idx)) void engineRef.current?.setAbrVariant(idx);
+    }
+  }
+
+  const abrVariantsDesc = telemetry?.abr?.variants
+    ? [...telemetry.abr.variants].sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || b.bandwidth - a.bandwidth)
+    : [];
+  const activeAbrVariant = telemetry?.abr?.variants[telemetry.abr.activeIndex];
+  const dvrAvailPct = dvrMax > 0 ? Math.min(100, Math.max(0, (dvrAvailable / dvrMax) * 100)) : 0;
+  const dvrPosPct = dvrMax > 0 ? Math.min(100, Math.max(0, ((dvrMax - dvrBehind) / dvrMax) * 100)) : 100;
+  const dvrCacheStartPct = Math.max(0, 100 - dvrAvailPct);
+  const scrubTrackBg = `linear-gradient(to right, rgba(255,255,255,0.08) 0%, rgba(255,255,255,0.08) ${dvrCacheStartPct}%, rgba(255,255,255,0.28) ${dvrCacheStartPct}%, rgba(255,255,255,0.28) ${dvrPosPct}%, rgba(255,37,130,0.72) ${dvrPosPct}%, rgba(255,37,130,0.72) 100%)`;
+  const showMasthead = view === 'signal' || !isActive || mastheadOpen;
+  const latencyLabel = isTimeshifted
+    ? `-${Math.round(dvrBehind)}s`
+    : latency4s
+      ? `${latency4s.avg} ms`
+      : telemetry?.latencyMs !== null && telemetry?.latencyMs !== undefined
+        ? `${telemetry.latencyMs} ms`
+        : '';
+
   return (
     <div className="theatre-root">
-      <header className="theatre-header">
+      {/* Invisible top-edge gesture zone to reveal the floating masthead on mouse entry */}
+      {view === 'stage' && isActive && !showMasthead && (
+        <>
+          <div
+            className="masthead-hotspot"
+            onMouseEnter={() => revealMasthead(true)}
+            aria-hidden="true"
+          />
+          <button
+            className="masthead-peek"
+            onClick={() => revealMasthead(false)}
+            onMouseEnter={() => revealMasthead(true)}
+            aria-label="Show Wavey menu"
+            title="Show menu"
+          >
+            <MenuPeekIcon />
+          </button>
+        </>
+      )}
+
+      <header
+        className={`theatre-header ${view === 'stage' ? 'floating' : 'docked'} ${showMasthead ? 'visible' : 'hidden'}`}
+        onMouseEnter={() => {
+          if (view === 'stage' && isActive) revealMasthead(true);
+        }}
+        onMouseLeave={() => {
+          if (view === 'stage' && isActive) scheduleHideMasthead();
+        }}
+      >
         <div className="theatre-brand">
           <a className="wavey-wordmark" href="/disco">WAVEY</a>
           {displayTitle && (
@@ -579,6 +717,11 @@ export function App() {
         </div>
 
         <div className="header-actions">
+          <span className="format-whisper num">
+            {telemetry
+              ? `${activeTransportTag} · ${displayCodecLabel} · ${telemetry.sampleRate / 1000} kHz`
+              : `${isVideoProgramme && transport === 'auto' ? 'LL-HLS' : activeTransportTag} · ${displayCodecLabel} · 48 kHz`}
+          </span>
           <div className="buffer-switch" role="group" aria-label="Buffering recipe">
             {BUFFER_PROFILES.map((bp) => (
               <button
@@ -675,9 +818,9 @@ export function App() {
               </button>
 
               <button
-                className={`live-dot-btn ${isActive ? 'on' : ''}`}
-                onClick={() => (isActive ? engineRef.current?.resync() : handlePrimaryPlayToggle())}
-                title={isActive ? 'Jump to live edge' : 'Play'}
+                className={`live-dot-btn ${isActive && !isTimeshifted ? 'on' : ''} ${isTimeshifted ? 'behind' : ''}`}
+                onClick={() => (isActive ? void engineRef.current?.returnToLive() : handlePrimaryPlayToggle())}
+                title={isTimeshifted ? 'Return to live edge' : isActive ? 'Snap to live edge' : 'Play'}
               >
                 <span className="live-dot" />
                 <span>{state === 'connecting' || state === 'buffering' ? state : 'LIVE'}</span>
@@ -703,16 +846,99 @@ export function App() {
                   onChange={(e) => handleVolumeChange(Number(e.target.value))}
                 />
               </div>
+
+              {isActive && (
+                <div className="dvr-wrap" title={`30s live back-cache (${Math.round(dvrAvailable)}s buffered)`}>
+                  <input
+                    className="dvr-slider"
+                    type="range"
+                    aria-label="30-second live back-cache scrub"
+                    min={0}
+                    max={dvrMax}
+                    step={0.5}
+                    value={Math.max(0, Math.min(dvrMax, dvrMax - dvrBehind))}
+                    disabled={dvrAvailable < 1}
+                    style={{ background: scrubTrackBg }}
+                    onPointerDown={() => {
+                      scrubDraggingRef.current = true;
+                    }}
+                    onPointerUp={(e) => {
+                      scrubDraggingRef.current = false;
+                      commitScrub(Number((e.target as HTMLInputElement).value));
+                    }}
+                    onKeyUp={(e) => {
+                      commitScrub(Number((e.target as HTMLInputElement).value));
+                    }}
+                    onChange={(e) => handleScrubInput(Number(e.target.value))}
+                  />
+                  <span className={`dvr-offset num ${isTimeshifted ? 'behind' : ''}`}>
+                    {isTimeshifted ? `-${Math.round(dvrBehind)}s` : `${Math.round(dvrAvailable)}s`}
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="transport-group">
-              <span className="format-whisper num">
-                {telemetry
-                  ? `${activeTransportTag} · ${displayCodecLabel} · ${telemetry.sampleRate / 1000} kHz${
-                      latency4s ? ` · ${latency4s.avg} ms` : telemetry.latencyMs !== null ? ` · ${telemetry.latencyMs} ms` : ''
-                    }`
-                  : `${isVideoProgramme && transport === 'auto' ? 'LL-HLS' : activeTransportTag} · ${displayCodecLabel} · 48 kHz`}
-              </span>
+              {latencyLabel && (
+                <span className={`latency-whisper num ${isTimeshifted ? 'behind' : ''}`}>
+                  {latencyLabel}
+                </span>
+              )}
+              {abrVariantsDesc.length > 0 && (
+                <div className="versions-wrap" ref={versionsWrapRef}>
+                  <button
+                    className={`ctrl-btn versions-btn ${versionsOpen ? 'active' : ''}`}
+                    onClick={() => setVersionsOpen((v) => !v)}
+                    aria-label="Stream versions"
+                    aria-expanded={versionsOpen}
+                    title={activeAbrVariant ? `Versions (${activeAbrVariant.label})` : 'Versions'}
+                  >
+                    <VersionsIcon />
+                  </button>
+                  {versionsOpen && (
+                    <div className="versions-popover" role="menu" aria-label="Video versions">
+                      <div className="versions-head">Versions</div>
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={telemetry?.abr?.mode !== 'manual'}
+                        className={`versions-item ${telemetry?.abr?.mode !== 'manual' ? 'active' : ''}`}
+                        onClick={() => handleSelectQuality('auto')}
+                      >
+                        <span className="versions-name">
+                          <span className="versions-dot" />
+                          Auto
+                        </span>
+                        <span className="versions-meta num">
+                          {activeAbrVariant ? activeAbrVariant.label : 'ABR'}
+                        </span>
+                      </button>
+                      {abrVariantsDesc.map((v) => {
+                        const isManualMatch = telemetry?.abr?.mode === 'manual' && telemetry.abr.selectedIndex === v.index;
+                        const isCurrentLive = telemetry?.abr?.activeIndex === v.index;
+                        return (
+                          <button
+                            key={v.index}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={isManualMatch}
+                            className={`versions-item ${isManualMatch ? 'active' : ''} ${isCurrentLive ? 'current' : ''}`}
+                            onClick={() => handleSelectQuality(String(v.index))}
+                          >
+                            <span className="versions-name">
+                              <span className="versions-dot" />
+                              {v.label}
+                            </span>
+                            <span className="versions-meta num">
+                              {formatBitrateLabel(v.bandwidth)}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
               <button
                 className="ctrl-btn"
                 onClick={handleToggleFullscreen}
@@ -1080,4 +1306,31 @@ function drawMinimalScope(canvas: HTMLCanvasElement | null, m: AudioMeterFrame, 
     ctx.lineWidth = layer.width;
     ctx.stroke();
   }
+}
+
+function formatBitrateLabel(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return '';
+  if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1)} Mbps`;
+  return `${Math.round(bps / 1000)} kbps`;
+}
+
+function VersionsIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M8 2.2L14 5.4L8 8.6L2 5.4L8 2.2Z" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" />
+      <path d="M2.5 8.6L8 11.5L13.5 8.6" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M2.5 11.4L8 14.2L13.5 11.4" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" opacity="0.6" />
+    </svg>
+  );
+}
+
+function MenuPeekIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M3 5H13" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+      <path d="M5.5 8.5H13" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" opacity="0.72" />
+      <circle cx="3.2" cy="8.5" r="1" fill="#ff2582" />
+      <path d="M3 12H13" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" opacity="0.5" />
+    </svg>
+  );
 }

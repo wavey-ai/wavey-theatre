@@ -78,6 +78,37 @@ export interface AudioMeterFrame {
   bands: number[];
 }
 
+export interface AbrVariantInfo {
+  index: number;
+  label: string;
+  width?: number;
+  height?: number;
+  bandwidth: number;
+  frameRate?: number;
+  uri: string;
+}
+
+export interface AbrTelemetry {
+  mode: 'auto' | 'manual';
+  selectedIndex: number | null;
+  activeIndex: number;
+  estimatedBps: number;
+  variants: AbrVariantInfo[];
+}
+
+export interface DvrTelemetry {
+  /** Maximum supported back-cache / timeshift window in seconds (default 30). */
+  maxWindowSec: number;
+  /** Currently seekable back-cache depth behind live in seconds (0..maxWindowSec). */
+  availableSec: number;
+  /** Current playback position behind live edge in seconds (0 = live edge). */
+  behindLiveSec: number;
+  /** True while playing back behind the live edge. */
+  timeshifted: boolean;
+  /** True when the engine dynamically switched from live UDP into LL-HLS mode for timeshift. */
+  dynamicHlsActive: boolean;
+}
+
 export interface SignalPathTelemetry {
   state: PlayerState;
   transport: TransportKind | null;
@@ -113,6 +144,10 @@ export interface SignalPathTelemetry {
   kbpsIn: number;
   /** Whether the active transport is using unreliable UDP datagrams (WebTransport or WebRTC UDP). */
   isUnreliableUdp: boolean;
+  /** 30-second rolling back-cache / DVR scrub telemetry. */
+  dvr?: DvrTelemetry;
+  /** Multivariant ABR ladder & active rendition telemetry (when master.m3u8 has multiple renditions). */
+  abr?: AbrTelemetry;
   /** Live video decode/render stats when a video track is active. */
   video?: {
     codec: string;
