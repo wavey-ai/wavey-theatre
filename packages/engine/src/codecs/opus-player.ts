@@ -52,6 +52,28 @@ export interface OpusPlayerOptions {
   onDecoded?: (frame: DecodedPcmFrame) => void;
 }
 
+function buildAacAudioSpecificConfig(sampleRate: number, channels: 1 | 2): Uint8Array {
+  // ISO 14496-3 AudioSpecificConfig: audioObjectType (5 bits = 2 AAC-LC),
+  // samplingFrequencyIndex (4 bits), channelConfiguration (4 bits), frameLength/core/ext (3 bits = 0)
+  const FREQ_TABLE = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+  let freqIdx = FREQ_TABLE.indexOf(sampleRate);
+  if (freqIdx < 0) freqIdx = 3; // default 48000 Hz
+  const aot = 2; // AAC-LC
+  const ch = channels === 1 ? 1 : 2;
+  const b0 = ((aot & 0x1f) << 3) | ((freqIdx >> 1) & 0x07);
+  const b1 = ((freqIdx & 0x01) << 7) | ((ch & 0x0f) << 3);
+  return new Uint8Array([b0, b1]);
+}
+
+function stripAdtsIfPresent(data: Uint8Array): Uint8Array {
+  if (data.byteLength > 7 && data[0] === 0xff && (data[1]! & 0xf0) === 0xf0) {
+    const hasCrc = (data[1]! & 0x01) === 0;
+    const hdrLen = hasCrc ? 9 : 7;
+    if (data.byteLength > hdrLen) return data.subarray(hdrLen);
+  }
+  return data;
+}
+
 export class WaveyAudioDecoder {
   private readonly opts: OpusPlayerOptions;
   private wasmDec: OpusWasmDecoderInstance | undefined;
@@ -106,7 +128,9 @@ export class WaveyAudioDecoder {
       numberOfChannels: this.opts.channels,
       ...(this.opts.codec === 'flac'
         ? { description: buildFlacStreamInfo(this.opts.sampleRate, this.opts.channels, 24, this.opts.frameSamples) }
-        : {}),
+        : this.opts.codec === 'aac'
+          ? { description: buildAacAudioSpecificConfig(this.opts.sampleRate, this.opts.channels) }
+          : {}),
     };
     const support = await AD.isConfigSupported(config);
     if (!support.supported) {
@@ -231,12 +255,13 @@ export class WaveyAudioDecoder {
         ...(unit.ptsSamples !== undefined ? { ptsSamples: unit.ptsSamples } : {}),
       });
       if (this.metaQueue.length > 512) this.metaQueue.shift();
+      const payload = unit.codec === 'aac' ? stripAdtsIfPresent(unit.data) : unit.data;
       this.webCodecsDec.decode(
         new EncodedAudioChunk({
           type: 'key',
           timestamp: this.timestampUs,
           duration: durationUs,
-          data: unit.data,
+          data: payload,
         }),
       );
       this.timestampUs += durationUs;

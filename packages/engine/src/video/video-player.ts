@@ -198,8 +198,9 @@ export class WaveyVideoPlayer {
           this.decodeLatencyMs = this.decodeLatencyMs === 0 ? nowMs - started : this.decodeLatencyMs * 0.8 + (nowMs - started) * 0.2;
         }
 
-        // Keep decoded queue tightly bounded (max 4 frames) so latency never drifts
-        while (this.queue.length >= 4) {
+        // Keep decoded queue bounded (~24 frames / 960ms) so A/V-synced frames waiting for the audio
+        // jitter buffer never get prematurely evicted while staying tightly bounded in memory.
+        while (this.queue.length >= 24) {
           const old = this.queue.shift();
           old?.frame.close();
           this.droppedFrames += 1;
@@ -334,11 +335,15 @@ export class WaveyVideoPlayer {
 
     const fw = frame.displayWidth || frame.codedWidth || 1;
     const fh = frame.displayHeight || frame.codedHeight || 1;
+    if (fw > 1 && fh > 1 && fw <= 3840 && fh <= 2160 && (canvas.width !== fw || canvas.height !== fh)) {
+      canvas.width = fw;
+      canvas.height = fh;
+    }
     const cw = canvas.width;
     const ch = canvas.height;
     if (cw <= 0 || ch <= 0) return;
 
-    ctx.fillStyle = '#03060f';
+    ctx.fillStyle = '#020204';
     ctx.fillRect(0, 0, cw, ch);
 
     const fit = this.opts.fit ?? 'contain';
