@@ -11,7 +11,7 @@ import { AudioSampleFormat } from '../aep1';
 import { AbrController, type AbrConfig } from '../abr';
 import { demuxFmp4Fragments, parseInitSegment, type ParsedInitSegment } from '../fmp4';
 import { isFrameHeaderV2, isRawFlacFrame, parseFrameHeaderV2Stream, splitRawFlacFrames } from '../soundkit-v2';
-import type { CodecKind } from '../types';
+import type { AbrTelemetry, AbrVariantInfo, CodecKind } from '../types';
 import type { EncodedVideoUnit } from '../video/video-player';
 import { parseAlternatesHeader, type EncodedAudioUnit, type MediaTransport, type TransportSink } from './transport';
 
@@ -22,6 +22,13 @@ export interface HlsVariant {
   frameRate?: number;
   codecs?: string;
   uri: string;
+}
+
+export interface HlsSegment {
+  msn: number;
+  durationS: number;
+  uri: string;
+  publishedMs?: number;
 }
 
 export interface HlsPart {
@@ -46,8 +53,19 @@ export interface ParsedMediaPlaylist {
   partTargetS: number;
   canBlockReload: boolean;
   mapUri?: string;
+  segments: HlsSegment[];
   parts: HlsPart[];
   preloadHint?: HlsPreloadHint;
+}
+
+export function formatVariantLabel(v: HlsVariant): string {
+  if (v.height) {
+    if (v.height >= 2160) return '4K';
+    if (v.height >= 1440) return '1440p';
+    return `${v.height}p`;
+  }
+  if (v.bandwidth >= 1_000_000) return `${(v.bandwidth / 1_000_000).toFixed(1)}M`;
+  return `${Math.max(1, Math.round(v.bandwidth / 1000))}k`;
 }
 
 function parseAttrList(raw: string): Record<string, string> {
@@ -69,9 +87,12 @@ export function parseMediaPlaylist(text: string): ParsedMediaPlaylist {
   let currentPdtMs: number | undefined;
   let nextGap = false;
   let mapUri: string | undefined;
+  const segments: HlsSegment[] = [];
   const parts: HlsPart[] = [];
   const variants: HlsVariant[] = [];
   let pendingVariant: Omit<HlsVariant, 'uri'> | null = null;
+  let pendingSegDur: number | null = null;
+  let segPdtMs: number | undefined;
   let preloadHint: HlsPreloadHint | undefined;
 
   for (const rawLine of text.split(/\r?\n/)) {
@@ -102,7 +123,14 @@ export function parseMediaPlaylist(text: string): ParsedMediaPlaylist {
       canBlockReload = attrs['CAN-BLOCK-RELOAD'] === 'YES';
     } else if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
       const parsed = Date.parse(line.slice(25));
-      if (Number.isFinite(parsed)) currentPdtMs = parsed;
+      if (Number.isFinite(parsed)) {
+        currentPdtMs = parsed;
+        segPdtMs = parsed;
+      }
+    } else if (line.startsWith('#EXTINF:')) {
+      const rawDur = line.slice(8).split(',')[0] ?? '0';
+      const parsedDur = Number.parseFloat(rawDur);
+      if (Number.isFinite(parsedDur) && parsedDur > 0) pendingSegDur = parsedDur;
     } else if (line === '#EXT-X-GAP') {
       nextGap = true;
     } else if (line.startsWith('#EXT-X-PART:')) {
@@ -133,6 +161,16 @@ export function parseMediaPlaylist(text: string): ParsedMediaPlaylist {
         variants.push({ ...pendingVariant, uri: line });
         pendingVariant = null;
       } else {
+        if (pendingSegDur !== null) {
+          segments.push({
+            msn: currentMsn,
+            durationS: pendingSegDur,
+            uri: line,
+            ...(segPdtMs !== undefined ? { publishedMs: Math.round(segPdtMs) } : {}),
+          });
+          if (segPdtMs !== undefined) segPdtMs += pendingSegDur * 1000;
+          pendingSegDur = null;
+        }
         currentMsn += 1;
         currentPart = 0;
         nextGap = false;
@@ -147,6 +185,7 @@ export function parseMediaPlaylist(text: string): ParsedMediaPlaylist {
     partTargetS,
     canBlockReload,
     ...(mapUri ? { mapUri } : {}),
+    segments,
     parts,
     ...(preloadHint ? { preloadHint } : {}),
   };
@@ -250,6 +289,8 @@ export class CustomLlHlsLane implements MediaTransport {
   private mediaPlaylistUrl: string;
   private abr: AbrController | undefined;
   private abort = new AbortController();
+  private loopAbort = new AbortController();
+  private loopGen = 0;
   private stopped = false;
   private cursor: { msn: number; part: number } | null = null;
   private tailSeq: number | null = null;
@@ -258,6 +299,9 @@ export class CustomLlHlsLane implements MediaTransport {
   private resyncPending = false;
   private lastArrival: number | undefined;
   private ptsCounter = 0;
+  private lastPartTargetS = 0.04;
+  private lastUseTail = false;
+  private dvrBehindSec = 0;
 
   constructor(cfg: CustomLlHlsConfig) {
     this.cfg = cfg;
@@ -267,8 +311,52 @@ export class CustomLlHlsLane implements MediaTransport {
     this.now = cfg.now ?? (() => performance.now());
   }
 
+  private emitAbrState(): void {
+    if (!this.abr) return;
+    const all = this.abr.allVariants;
+    const variants: AbrVariantInfo[] = all.map((v, index) => ({
+      index,
+      label: formatVariantLabel(v),
+      ...(v.width !== undefined ? { width: v.width } : {}),
+      ...(v.height !== undefined ? { height: v.height } : {}),
+      bandwidth: v.bandwidth,
+      ...(v.frameRate !== undefined ? { frameRate: v.frameRate } : {}),
+      uri: v.uri,
+    }));
+    const payload: AbrTelemetry = {
+      mode: this.abr.mode,
+      selectedIndex: this.abr.manualIndex,
+      activeIndex: this.abr.currentIndex,
+      estimatedBps: this.abr.estimatedBps,
+      variants,
+    };
+    this.cfg.sink.onAbrState?.(payload);
+  }
+
+  private reportServerDvrWindow(playlist: ParsedMediaPlaylist): void {
+    if (playlist.segments.length === 0) return;
+    let total = 0;
+    for (const s of playlist.segments) total += s.durationS;
+    if (total > 0) {
+      this.cfg.sink.onServerDvrWindow?.(total);
+    }
+  }
+
+  private resetLoopAbort(): { gen: number; signal: AbortSignal } {
+    this.loopGen += 1;
+    this.loopAbort.abort();
+    this.loopAbort = new AbortController();
+    const signal = this.loopAbort.signal;
+    if (this.abort.signal.aborted) {
+      this.loopAbort.abort();
+    } else {
+      this.abort.signal.addEventListener('abort', () => this.loopAbort.abort(), { once: true });
+    }
+    return { gen: this.loopGen, signal };
+  }
+
   async start(): Promise<void> {
-    let playlist = await this.fetchPlaylist(this.mediaPlaylistUrl);
+    let playlist = await this.fetchPlaylist(this.mediaPlaylistUrl, this.abort.signal);
     if (this.stopped) return;
 
     // Resolve Multivariant / Master Playlist automatically using AbrController
@@ -276,18 +364,29 @@ export class CustomLlHlsLane implements MediaTransport {
       this.abr = new AbrController(playlist.variants, { now: this.now, ...this.cfg.abr });
       const chosen = this.abr.currentVariant ?? playlist.variants[0]!;
       this.mediaPlaylistUrl = resolvePartUrl(this.masterUrl, chosen.uri);
-      playlist = await this.fetchPlaylist(this.mediaPlaylistUrl);
+      this.emitAbrState();
+      playlist = await this.fetchPlaylist(this.mediaPlaylistUrl, this.abort.signal);
       if (this.stopped) return;
     }
 
+    await this.startLiveFromPlaylist(playlist);
+  }
+
+  private async startLiveFromPlaylist(playlist: ParsedMediaPlaylist): Promise<void> {
+    this.dvrBehindSec = 0;
+    this.reportServerDvrWindow(playlist);
     if (playlist.mapUri) {
-      await this.ensureInitSegment(playlist.mapUri);
+      await this.ensureInitSegment(playlist.mapUri, this.abort.signal);
     }
 
     const parts = playlist.parts;
+    this.lastPartTargetS = playlist.partTargetS;
     const useTail =
       this.cfg.mode === 'tail' ||
       (this.cfg.mode !== 'parts' && playlist.partTargetS <= 0.005 && !playlist.mapUri);
+    this.lastUseTail = useTail;
+
+    const { gen, signal } = this.resetLoopAbort();
 
     if (useTail) {
       // Extract real part sequence number from the latest part URI (e.g. part97240.bin -> 97240).
@@ -304,7 +403,7 @@ export class CustomLlHlsLane implements MediaTransport {
       const seqMatch = anchorPart?.uri.match(/part(\d+)\./);
       const seqNum = seqMatch ? Number(seqMatch[1]) : null;
       this.tailSeq = seqNum !== null ? (playlist.mapUri && seqNum > 0 ? seqNum - 1 : seqNum) : null;
-      void this.tailLoop(playlist.partTargetS);
+      void this.tailLoop(playlist.partTargetS, gen, signal);
     } else {
       // Start at the latest independent (keyframe) part near the live edge for instant join!
       let startIdx = Math.max(0, parts.length - 2);
@@ -317,48 +416,206 @@ export class CustomLlHlsLane implements MediaTransport {
       const initialBatch = parts.slice(startIdx);
       if (initialBatch.length > 0) {
         this.cursor = { msn: initialBatch[0]!.msn, part: initialBatch[0]!.part };
-        await this.fetchAndEmitParts(initialBatch, playlist.partTargetS);
+        await this.fetchAndEmitParts(initialBatch, playlist.partTargetS, signal);
       }
-      void this.partsLoop();
+      if (!this.stopped && gen === this.loopGen) {
+        void this.partsLoop(gen, signal);
+      }
     }
   }
 
+  /** Switches manual ABR variant (index in AbrController's ascending list) or restores Auto (null). */
+  async setManualVariant(index: number | null): Promise<void> {
+    if (!this.abr || this.stopped) return;
+    const prevBw = this.abr.currentVariant?.bandwidth ?? 0;
+    const decision = this.abr.setManualIndex(index);
+    if (!decision) return;
+    this.emitAbrState();
+    const nextUrl = resolvePartUrl(this.masterUrl, decision.variant.uri);
+    if (nextUrl === this.mediaPlaylistUrl && !decision.switched) return;
+    this.mediaPlaylistUrl = nextUrl;
+    this.cfg.sink.onAbrSwitch?.({
+      fromBandwidth: prevBw,
+      toBandwidth: decision.variant.bandwidth,
+      estimatedBps: decision.estimatedBps,
+      reason: index === null ? 'auto' : 'manual',
+    });
+    const playlist = await this.fetchPlaylist(this.mediaPlaylistUrl, this.abort.signal);
+    if (this.stopped) return;
+    if (this.dvrBehindSec >= 0.5) {
+      await this.seekBehindLive(this.dvrBehindSec);
+    } else {
+      await this.startLiveFromPlaylist(playlist);
+    }
+  }
+
+  /**
+   * Seeks backward into server-side #EXTINF segment history when available.
+   * Returns true if server segments covered the seek (and segment DVR loop started);
+   * returns false if the playlist does not retain enough history (caller should use client 30s back-cache).
+   */
+  async seekBehindLive(secondsBehind: number): Promise<boolean> {
+    if (this.stopped) return false;
+    if (secondsBehind < 0.5) {
+      this.returnToLive();
+      return true;
+    }
+    const playlist = await this.fetchPlaylist(this.mediaPlaylistUrl, this.abort.signal);
+    if (this.stopped) return false;
+    this.reportServerDvrWindow(playlist);
+    const segs = playlist.segments;
+    if (segs.length < 2) return false;
+
+    let totalSegDur = 0;
+    for (const s of segs) totalSegDur += s.durationS;
+    if (totalSegDur < 2) return false;
+
+    if (playlist.mapUri) {
+      await this.ensureInitSegment(playlist.mapUri, this.abort.signal);
+    }
+
+    // Walk backward from the newest segment to find the segment matching secondsBehind
+    let acc = 0;
+    let targetIdx = segs.length - 1;
+    for (let i = segs.length - 1; i >= 0; i--) {
+      acc += segs[i]!.durationS;
+      targetIdx = i;
+      if (acc >= secondsBehind) break;
+    }
+    const startMsn = segs[targetIdx]!.msn;
+    this.dvrBehindSec = Math.min(secondsBehind, totalSegDur);
+    const { gen, signal } = this.resetLoopAbort();
+    void this.dvrSegmentLoop(startMsn, gen, signal);
+    return true;
+  }
+
+  /** Cancels any server DVR loop and snaps cleanly back to the live edge. */
+  returnToLive(): void {
+    if (this.stopped) return;
+    this.dvrBehindSec = 0;
+    void this.fetchPlaylist(this.mediaPlaylistUrl, this.abort.signal)
+      .then((pl) => {
+        if (!this.stopped) return this.startLiveFromPlaylist(pl);
+      })
+      .catch(() => {
+        this.resyncPending = true;
+      });
+  }
+
   resync(): void {
+    if (this.dvrBehindSec >= 0.5) {
+      this.returnToLive();
+      return;
+    }
     this.resyncPending = true;
   }
 
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
+    this.loopGen += 1;
+    this.loopAbort.abort();
     this.abort.abort();
   }
 
-  private async ensureInitSegment(mapUri: string): Promise<void> {
+  private async ensureInitSegment(mapUri: string, signal: AbortSignal = this.abort.signal): Promise<void> {
     const resolved = resolvePartUrl(this.mediaPlaylistUrl, mapUri);
     if (resolved === this.loadedMapUrl && this.initSegment) return;
-    const res = await this.fetchFn(resolved, { signal: this.abort.signal });
+    const res = await this.fetchFn(resolved, { signal });
     if (!res.ok) throw new Error(`Init MAP segment HTTP ${res.status}`);
     const bytes = new Uint8Array(await res.arrayBuffer());
     this.initSegment = parseInitSegment(bytes);
     this.loadedMapUrl = resolved;
   }
 
-  private async partsLoop(): Promise<void> {
+  /** Paced real-time playback of historical #EXTINF segments for 30s DVR scrubbing. */
+  private async dvrSegmentLoop(startMsn: number, gen: number, signal: AbortSignal): Promise<void> {
+    let nextMsn = startMsn;
+    let retries = 0;
+    const maxRetries = this.cfg.maxRetries ?? 4;
+    let paceAnchorWall = 0;
+    let emittedDurMs = 0;
+
+    while (!this.stopped && gen === this.loopGen) {
+      try {
+        const playlist = await this.fetchPlaylist(this.mediaPlaylistUrl, signal);
+        if (this.stopped || gen !== this.loopGen) return;
+        this.reportServerDvrWindow(playlist);
+        if (playlist.mapUri) {
+          await this.ensureInitSegment(playlist.mapUri, signal);
+        }
+
+        const segs = playlist.segments;
+        if (segs.length === 0) {
+          await sleepMs(250, signal);
+          continue;
+        }
+
+        // Clamp if playlist slid past nextMsn
+        if (nextMsn < segs[0]!.msn) {
+          nextMsn = segs[0]!.msn;
+        }
+
+        const ready = segs.filter((s) => s.msn >= nextMsn);
+        if (ready.length === 0) {
+          await sleepMs(250, signal);
+          continue;
+        }
+
+        // Fetch and smoothly pace segments in real time (emitSegmentPaced already paces each segment over ~920ms)
+        for (const seg of ready.slice(0, 2)) {
+          if (this.stopped || gen !== this.loopGen) return;
+          const segUrl = resolvePartUrl(this.mediaPlaylistUrl, seg.uri);
+          const res = await this.fetchFn(segUrl, { signal });
+          if (res.status === 410 || res.status === 429) {
+            this.handleEdgeControlStatus(res);
+            return;
+          }
+          if (!res.ok) {
+            nextMsn = seg.msn + 1;
+            continue;
+          }
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          retries = 0;
+          if (paceAnchorWall === 0) paceAnchorWall = this.now();
+          emittedDurMs += seg.durationS * 1000;
+          await this.emitSegmentPaced(bytes, Math.round(this.dvrBehindSec * 1000), seg.publishedMs, signal);
+          nextMsn = seg.msn + 1;
+        }
+      } catch (err) {
+        if (this.stopped || signal.aborted || gen !== this.loopGen) return;
+        retries += 1;
+        if (retries > maxRetries) {
+          this.stop();
+          this.cfg.sink.onFailure({
+            kind: 'network',
+            message: `LL-HLS DVR failed: ${err instanceof Error ? err.message : String(err)}`,
+            recoverable: false,
+          });
+          return;
+        }
+        await sleepMs(Math.min(400, 50 * retries), signal).catch(() => undefined);
+      }
+    }
+  }
+
+  private async partsLoop(gen: number, signal: AbortSignal): Promise<void> {
     let retries = 0;
     const maxRetries = this.cfg.maxRetries ?? 4;
 
-    while (!this.stopped) {
+    while (!this.stopped && gen === this.loopGen) {
       try {
         const nextUrl =
           this.cursor && !this.resyncPending
             ? buildBlockingReloadUrl(this.mediaPlaylistUrl, this.cursor.msn, this.cursor.part)
             : this.mediaPlaylistUrl;
-        const playlist = await this.fetchPlaylist(nextUrl);
+        const playlist = await this.fetchPlaylist(nextUrl, signal);
         retries = 0;
-        if (this.stopped) return;
+        if (this.stopped || gen !== this.loopGen) return;
+        this.reportServerDvrWindow(playlist);
 
         if (playlist.mapUri) {
-          await this.ensureInitSegment(playlist.mapUri);
+          await this.ensureInitSegment(playlist.mapUri, signal);
         }
 
         if (this.resyncPending && playlist.parts.length > 0) {
@@ -389,7 +646,7 @@ export class CustomLlHlsLane implements MediaTransport {
           // If server advertised a PRELOAD-HINT PART, fetch it immediately (true LL-HLS zero-wait!)
           if (playlist.preloadHint?.type === 'PART') {
             const hintUrl = resolvePartUrl(this.mediaPlaylistUrl, playlist.preloadHint.uri);
-            const res = await this.fetchFn(hintUrl, { signal: this.abort.signal });
+            const res = await this.fetchFn(hintUrl, { signal });
             if (res.ok) {
               const bytes = new Uint8Array(await res.arrayBuffer());
               this.emitMediaBytes(bytes, 0, undefined);
@@ -397,12 +654,12 @@ export class CustomLlHlsLane implements MediaTransport {
               continue;
             }
           }
-          await sleepMs(Math.max(8, Math.round(playlist.partTargetS * 350)), this.abort.signal);
+          await sleepMs(Math.max(8, Math.round(playlist.partTargetS * 350)), signal);
           continue;
         }
-        await this.fetchAndEmitParts(fresh, playlist.partTargetS);
+        await this.fetchAndEmitParts(fresh, playlist.partTargetS, signal);
       } catch (err) {
-        if (this.stopped || this.abort.signal.aborted) return;
+        if (this.stopped || signal.aborted || gen !== this.loopGen) return;
         retries += 1;
         if (retries > maxRetries) {
           this.stop();
@@ -413,19 +670,19 @@ export class CustomLlHlsLane implements MediaTransport {
           });
           return;
         }
-        await sleepMs(Math.min(400, 50 * retries), this.abort.signal).catch(() => undefined);
+        await sleepMs(Math.min(400, 50 * retries), signal).catch(() => undefined);
       }
     }
   }
 
-  private async tailLoop(partTargetS = 0.001): Promise<void> {
+  private async tailLoop(partTargetS = 0.001, gen: number = this.loopGen, signal: AbortSignal = this.loopAbort.signal): Promise<void> {
     let after: number | null = this.tailSeq;
     const isMicroPart = partTargetS <= 0.005;
     let partsPerBatch = this.cfg.tailParts ?? (isMicroPart ? 45 : 1);
     let retries = 0;
     const maxRetries = this.cfg.maxRetries ?? 4;
 
-    while (!this.stopped) {
+    while (!this.stopped && gen === this.loopGen) {
       try {
         if (this.resyncPending) {
           this.resyncPending = false;
@@ -434,7 +691,7 @@ export class CustomLlHlsLane implements MediaTransport {
         const tReq = Date.now();
         const tPerf = this.now();
         const url = buildNeedletailTailUrl(this.mediaPlaylistUrl, after, partsPerBatch);
-        const res = await this.fetchFn(url, { signal: this.abort.signal });
+        const res = await this.fetchFn(url, { signal });
         if (res.status === 410 || res.status === 429) {
           this.handleEdgeControlStatus(res);
           return;
@@ -458,8 +715,10 @@ export class CustomLlHlsLane implements MediaTransport {
             ? Number(availUs) / 1000
             : tReq - batchMs;
 
+        const tBody = this.now();
         const bytes = new Uint8Array(await res.arrayBuffer());
-        const elapsedMs = this.now() - tPerf;
+        const bodyMs = Math.max(1, this.now() - tBody);
+        const elapsedMs = Math.max(1, this.now() - tPerf);
         // Dynamically grow /tail micro-part batch modestly (capped at 65 ms) so serial HTTP/2
         // fetches outpace RTT without inflating server-side hold gaps into huge burst stalls.
         if (isMicroPart && this.cfg.tailParts === undefined && elapsedMs > batchMs * 1.25 && partsPerBatch < 65) {
@@ -469,8 +728,31 @@ export class CustomLlHlsLane implements MediaTransport {
         if (seqEnd !== null && Number.isFinite(seqEnd)) {
           after = seqEnd;
         }
+
+        // Auto-ABR observation in /tail mode (exclude live server long-poll production wait so
+        // real-time 120ms part cadence never masquerades as slow bandwidth).
+        if (this.abr && bytes.byteLength > 0) {
+          const prevBw = this.abr.currentVariant?.bandwidth ?? 0;
+          const wireMs = elapsedMs > batchMs * 1.35 ? Math.max(bodyMs, elapsedMs - batchMs) : bodyMs;
+          const decision = this.abr.observe(bytes.byteLength, wireMs);
+          if (decision?.switched) {
+            this.mediaPlaylistUrl = resolvePartUrl(this.masterUrl, decision.variant.uri);
+            this.emitAbrState();
+            this.cfg.sink.onAbrSwitch?.({
+              fromBandwidth: prevBw,
+              toBandwidth: decision.variant.bandwidth,
+              estimatedBps: decision.estimatedBps,
+              reason: decision.reason,
+            });
+            const nextPl = await this.fetchPlaylist(this.mediaPlaylistUrl, signal);
+            if (!this.stopped && gen === this.loopGen) {
+              await this.startLiveFromPlaylist(nextPl);
+            }
+            return;
+          }
+        }
       } catch (err) {
-        if (this.stopped || this.abort.signal.aborted) return;
+        if (this.stopped || signal.aborted || gen !== this.loopGen) return;
         retries += 1;
         if (retries > maxRetries) {
           this.stop();
@@ -481,7 +763,7 @@ export class CustomLlHlsLane implements MediaTransport {
           });
           return;
         }
-        await sleepMs(Math.min(400, 50 * retries), this.abort.signal).catch(() => undefined);
+        await sleepMs(Math.min(400, 50 * retries), signal).catch(() => undefined);
       }
     }
   }
@@ -498,16 +780,16 @@ export class CustomLlHlsLane implements MediaTransport {
     }
   }
 
-  private async fetchPlaylist(url: string): Promise<ParsedMediaPlaylist> {
+  private async fetchPlaylist(url: string, signal: AbortSignal = this.abort.signal): Promise<ParsedMediaPlaylist> {
     let lastStatus = 0;
     for (let attempt = 0; attempt < 5; attempt++) {
-      const res = await this.fetchFn(url, { signal: this.abort.signal });
+      const res = await this.fetchFn(url, { signal });
       if (res.status === 410 || res.status === 429) this.handleEdgeControlStatus(res);
       if (res.ok) return parseMediaPlaylist(await res.text());
       lastStatus = res.status;
       // Cold edge demand subscription takes ~20-120 ms on first request
       if ((res.status === 404 || res.status === 503) && attempt < 4) {
-        await sleepMs(150, this.abort.signal);
+        await sleepMs(150, signal);
         continue;
       }
       throw new Error(`Playlist HTTP ${res.status}`);
@@ -515,7 +797,7 @@ export class CustomLlHlsLane implements MediaTransport {
     throw new Error(`Playlist HTTP ${lastStatus}`);
   }
 
-  private async fetchAndEmitParts(parts: HlsPart[], partTargetS: number): Promise<void> {
+  private async fetchAndEmitParts(parts: HlsPart[], partTargetS: number, signal: AbortSignal = this.abort.signal): Promise<void> {
     // Pipeline up to 6 part fetches concurrently over HTTP/2 so RTT never starves high-FPS parts,
     // while emitting decoded bytes strictly in sequence order.
     const WINDOW = 6;
@@ -530,14 +812,14 @@ export class CustomLlHlsLane implements MediaTransport {
       const tStart = this.now();
       inflight.set(
         idx,
-        this.fetchFn(partUrl, { signal: this.abort.signal }).then((res) => ({ res, tStart })),
+        this.fetchFn(partUrl, { signal }).then((res) => ({ res, tStart })),
       );
     };
 
     for (let k = 0; k < Math.min(WINDOW, parts.length); k++) launch(k);
 
     for (let i = 0; i < parts.length; i++) {
-      if (this.stopped) return;
+      if (this.stopped || signal.aborted) return;
       if (i + WINDOW < parts.length) launch(i + WINDOW);
       const p = parts[i]!;
       this.cursor = { msn: p.msn, part: p.part + 1 };
@@ -565,6 +847,7 @@ export class CustomLlHlsLane implements MediaTransport {
         if (decision?.switched) {
           this.mediaPlaylistUrl = resolvePartUrl(this.masterUrl, decision.variant.uri);
           this.resyncPending = true;
+          this.emitAbrState();
           this.cfg.sink.onAbrSwitch?.({
             fromBandwidth: prevBw,
             toBandwidth: decision.variant.bandwidth,
@@ -573,6 +856,77 @@ export class CustomLlHlsLane implements MediaTransport {
           });
           return;
         }
+      }
+    }
+  }
+
+  /** Emits a full 1s #EXTINF fMP4 segment in smooth ~120ms chunks so VideoDecoder never backs up. */
+  private async emitSegmentPaced(
+    bytes: Uint8Array,
+    behindMs: number,
+    publishedMs: number | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const looksLikeFmp4 =
+      bytes.byteLength >= 8 &&
+      ((bytes[4] === 0x6d && bytes[5] === 0x6f && bytes[6] === 0x6f && bytes[7] === 0x66) ||
+        (bytes[4] === 0x73 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70));
+    if (!looksLikeFmp4 || !this.initSegment) {
+      this.emitMediaBytes(bytes, behindMs, publishedMs);
+      return;
+    }
+
+    const samples = demuxFmp4Fragments(bytes, this.initSegment);
+    const vTrack = this.initSegment.video;
+    const aTrack = this.initSegment.audio;
+    const allVideo: EncodedVideoUnit[] = [];
+    const allAudio: EncodedAudioUnit[] = [];
+
+    for (const s of samples) {
+      if (vTrack && s.trackId === vTrack.trackId) {
+        allVideo.push({
+          codec: vTrack.codec,
+          isKeyframe: s.isKeyframe,
+          ptsUs: Math.round((s.pts * 1_000_000) / vTrack.timescale),
+          durationUs: Math.round((s.duration * 1_000_000) / vTrack.timescale),
+          width: vTrack.width,
+          height: vTrack.height,
+          ...(vTrack.description ? { description: vTrack.description } : {}),
+          data: s.data,
+        });
+      } else if (aTrack && s.trackId === aTrack.trackId) {
+        const frames =
+          aTrack.codec === 'pcm'
+            ? Math.floor(s.data.byteLength / (aTrack.channels * (aTrack.pcmFormat === AudioSampleFormat.S16Le ? 2 : aTrack.pcmFormat === AudioSampleFormat.S32Le ? 4 : 3)))
+            : Math.max(1, Math.round((s.duration * aTrack.sampleRate) / aTrack.timescale));
+        allAudio.push({
+          codec: aTrack.codec,
+          data: s.data,
+          sampleRate: aTrack.sampleRate,
+          channels: aTrack.channels,
+          frames,
+          ...(aTrack.pcmFormat !== undefined ? { pcmFormat: aTrack.pcmFormat } : {}),
+          ptsSamples: Math.round((s.pts * aTrack.sampleRate) / aTrack.timescale),
+          ...(publishedMs !== undefined ? { publishedMs } : {}),
+        });
+      }
+    }
+
+    // Slice into ~8 chunks (~120ms each for a 1s segment) so VideoDecoder queue stays <= 3 frames!
+    const chunks = Math.max(1, Math.min(8, Math.ceil(allVideo.length / 3)));
+    const vPerChunk = Math.ceil(allVideo.length / chunks);
+    const aPerChunk = Math.ceil(allAudio.length / chunks);
+    const bytesPerChunk = Math.max(1, Math.round(bytes.byteLength / chunks));
+    const sliceMs = Math.round(920 / chunks);
+
+    for (let c = 0; c < chunks; c++) {
+      if (this.stopped || signal.aborted) return;
+      const vSlice = allVideo.slice(c * vPerChunk, (c + 1) * vPerChunk);
+      const aSlice = allAudio.slice(c * aPerChunk, (c + 1) * aPerChunk);
+      if (vSlice.length > 0) this.cfg.sink.onVideoUnits?.(vSlice, { bytes: bytesPerChunk });
+      if (aSlice.length > 0) this.cfg.sink.onUnits(aSlice, { bytes: bytesPerChunk, behindMs });
+      if (c + 1 < chunks) {
+        await sleepMs(sliceMs, signal);
       }
     }
   }

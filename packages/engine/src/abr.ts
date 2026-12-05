@@ -34,6 +34,7 @@ export class AbrController {
   private slowBps: number;
   private samples = 0;
   private currentIdx: number;
+  private manualIdx: number | null = null;
   private lastSwitchAt = 0;
 
   constructor(variants: readonly HlsVariant[], cfg: AbrConfig = {}) {
@@ -43,10 +44,53 @@ export class AbrController {
     this.upCooldownMs = cfg.stepUpCooldownMs ?? 3000;
     this.downCooldownMs = cfg.stepDownCooldownMs ?? 600;
     this.now = cfg.now ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()));
-    const init = cfg.initialBps ?? 1_500_000;
+    const init = cfg.initialBps ?? 10_000_000;
     this.fastBps = init;
     this.slowBps = init;
     this.currentIdx = this.pickBestIndex(init);
+  }
+
+  get allVariants(): readonly HlsVariant[] {
+    return this.variants;
+  }
+
+  get mode(): 'auto' | 'manual' {
+    return this.manualIdx === null ? 'auto' : 'manual';
+  }
+
+  get manualIndex(): number | null {
+    return this.manualIdx;
+  }
+
+  /** Pins a specific variant index (0..N-1), or passes null to restore Auto ABR. */
+  setManualIndex(index: number | null): AbrDecision | null {
+    if (this.variants.length === 0) return null;
+    if (index === null) {
+      this.manualIdx = null;
+      const desired = this.pickBestIndex(this.estimatedBps);
+      const switched = desired !== this.currentIdx;
+      this.currentIdx = desired;
+      this.lastSwitchAt = this.now();
+      return {
+        index: this.currentIdx,
+        variant: this.variants[this.currentIdx]!,
+        switched,
+        reason: switched ? (desired > this.currentIdx ? 'upgrade' : 'downgrade') : 'hold',
+        estimatedBps: this.estimatedBps,
+      };
+    }
+    const clamped = Math.max(0, Math.min(this.variants.length - 1, Math.floor(index)));
+    this.manualIdx = clamped;
+    const switched = clamped !== this.currentIdx;
+    this.currentIdx = clamped;
+    this.lastSwitchAt = this.now();
+    return {
+      index: this.currentIdx,
+      variant: this.variants[this.currentIdx]!,
+      switched,
+      reason: switched ? 'upgrade' : 'hold',
+      estimatedBps: this.estimatedBps,
+    };
   }
 
   get currentVariant(): HlsVariant | undefined {
@@ -78,6 +122,9 @@ export class AbrController {
     this.samples += 1;
 
     const est = this.estimatedBps;
+    if (this.manualIdx !== null) {
+      return { index: this.currentIdx, variant: this.variants[this.currentIdx]!, switched: false, reason: 'hold', estimatedBps: est };
+    }
     const t = this.now();
     const emergencyLowBuffer =
       bufferHealth !== undefined && bufferHealth.targetMs > 0 && bufferHealth.bufferMs < bufferHealth.targetMs * 0.45;
