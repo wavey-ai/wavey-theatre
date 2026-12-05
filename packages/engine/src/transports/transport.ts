@@ -35,6 +35,7 @@ export interface TransportSink {
   onArrivalGap(gapMs: number): void;
   onFailure(failure: TransportFailure): void;
   onResync?(skipped: { parts: number; ms: number }): void;
+  onAbrSwitch?(info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }): void;
 }
 
 export interface MediaTransport {

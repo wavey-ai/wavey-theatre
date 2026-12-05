@@ -14,6 +14,7 @@ import {
 } from './aep1';
 import { encodeInterleavedS24Le, WaveyAudioDecoder, type OpusWasmModule } from './codecs/opus-player';
 import { buildWorkletSource, WORKLET_PROCESSOR_NAME, type WorkletStatsMessage } from './audio/worklet';
+import type { AbrConfig } from './abr';
 import { CustomLlHlsLane } from './transports/ll-hls';
 import type { EncodedAudioUnit, MediaTransport, TransportFailure } from './transports/transport';
 import { WebRtcUdpLane } from './transports/webrtc-udp';
@@ -58,6 +59,7 @@ export interface EngineListeners {
   meter?: (meter: AudioMeterFrame) => void;
   error?: (err: Error) => void;
   edgeSwitch?: (info: { from?: string; to: string; transport: TransportKind; reason: string }) => void;
+  abrSwitch?: (info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }) => void;
 }
 
 const DEFAULT_BUFFER_MS: Record<TransportKind, number> = {
@@ -128,7 +130,17 @@ export class WaveyPlayerEngine {
   /** Direct connection to a custom LL-HLS playlist URL (video + audio fMP4 or SoundKit), bypassing /v1/listen. */
   async connectDirectLlHls(
     playlistUrl: string,
-    opts: { codec?: CodecKind; sampleRate?: number; channels?: 1 | 2; frameUs?: number; mode?: 'auto' | 'parts' | 'tail'; fetchImpl?: typeof fetch; canvas?: HTMLCanvasElement | null } = {},
+    opts: {
+      codec?: CodecKind;
+      sampleRate?: number;
+      channels?: 1 | 2;
+      frameUs?: number;
+      mode?: 'auto' | 'parts' | 'tail';
+      abr?: AbrConfig;
+      opusWasm?: OpusWasmModule;
+      fetchImpl?: typeof fetch;
+      canvas?: HTMLCanvasElement | null;
+    } = {},
   ): Promise<void> {
     this.stop();
     if (opts.canvas !== undefined) this.videoCanvas = opts.canvas;
@@ -140,7 +152,7 @@ export class WaveyPlayerEngine {
     this.targetMs = DEFAULT_BUFFER_MS['ll-hls'];
     this.activeEdge = { node: new URL(playlistUrl).host, region: 'direct', site: 'LL-HLS Direct', distance_km: 0, load: 0, lanes: { hls: { url: playlistUrl } } };
 
-    await this.setupAudioPipeline(undefined);
+    await this.setupAudioPipeline(opts.opusWasm);
     this.ensureVideoPlayer();
     const lane = new CustomLlHlsLane({
       url: playlistUrl,
@@ -149,6 +161,7 @@ export class WaveyPlayerEngine {
       channels: this.currentChannels,
       frameUs: this.currentFrameUs,
       ...(opts.mode ? { mode: opts.mode } : {}),
+      ...(opts.abr ? { abr: opts.abr } : {}),
       ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
       sink: this.makeDirectSink(),
     });
@@ -160,19 +173,30 @@ export class WaveyPlayerEngine {
   /** Direct connection to a WHEP Unreliable WebRTC UDP DataChannel endpoint carrying AEP1 + VEP1 datagrams. */
   async connectDirectWebRtcUdp(
     whepUrl: string,
-    opts: { edgeTicket?: string; aep1SessionId?: string; codec?: CodecKind; fetchImpl?: typeof fetch; RTCPeerConnectionCtor?: typeof RTCPeerConnection; canvas?: HTMLCanvasElement | null } = {},
+    opts: {
+      edgeTicket?: string;
+      aep1SessionId?: string;
+      codec?: CodecKind;
+      sampleRate?: number;
+      channels?: 1 | 2;
+      frameUs?: number;
+      opusWasm?: OpusWasmModule;
+      fetchImpl?: typeof fetch;
+      RTCPeerConnectionCtor?: typeof RTCPeerConnection;
+      canvas?: HTMLCanvasElement | null;
+    } = {},
   ): Promise<void> {
     this.stop();
     if (opts.canvas !== undefined) this.videoCanvas = opts.canvas;
     this.setState('connecting');
     this.currentCodec = opts.codec ?? 'pcm';
-    this.currentSampleRate = 48_000;
-    this.currentChannels = 2;
-    this.currentFrameUs = 10_000;
+    this.currentSampleRate = opts.sampleRate ?? 48_000;
+    this.currentChannels = opts.channels ?? 2;
+    this.currentFrameUs = opts.frameUs ?? (this.currentCodec === 'opus-custom' ? 1_000 : 10_000);
     this.targetMs = DEFAULT_BUFFER_MS['webrtc-udp'];
     this.activeEdge = { node: new URL(whepUrl).host, region: 'direct', site: 'WebRTC UDP Direct', distance_km: 0, load: 0, lanes: { rtc: { url: whepUrl } } };
 
-    await this.setupAudioPipeline(undefined);
+    await this.setupAudioPipeline(opts.opusWasm);
     this.ensureVideoPlayer();
     const lane = new WebRtcUdpLane({
       url: whepUrl,
@@ -491,6 +515,10 @@ export class WaveyPlayerEngine {
         this.lastGapMs = gapMs;
         this.jitterMs = this.jitterMs * 0.85 + diff * 0.15;
       },
+      onAbrSwitch: (info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }) => {
+        this.currentBitrateKbps = Math.round(info.toBandwidth / 1000);
+        this.listeners.abrSwitch?.(info);
+      },
       onFailure: (f: TransportFailure) => {
         this.listeners.error?.(new Error(`${f.kind}: ${f.message}`));
         if (!f.recoverable) this.setState('failed');
@@ -522,6 +550,10 @@ export class WaveyPlayerEngine {
         const diff = Math.abs(gapMs - this.lastGapMs);
         this.lastGapMs = gapMs;
         this.jitterMs = this.jitterMs * 0.85 + diff * 0.15;
+      },
+      onAbrSwitch: (info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }) => {
+        this.currentBitrateKbps = Math.round(info.toBandwidth / 1000);
+        this.listeners.abrSwitch?.(info);
       },
       onFailure: (f: TransportFailure) => {
         this.listeners.error?.(new Error(`${f.kind}: ${f.message}`));

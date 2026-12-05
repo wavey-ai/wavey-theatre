@@ -14,6 +14,10 @@ export interface OpusWasmDecodeResult {
 
 export interface OpusWasmDecoderInstance {
   dec_frame(packet: Uint8Array): OpusWasmDecodeResult;
+  /** Optional SoundKit full 32-bit float interleaved decode (avoids Int16 quantization). */
+  dec_frame_f32?(packet: Uint8Array): Float32Array;
+  /** Optional SoundKit/libopus native Packet Loss Concealment (PLC). */
+  dec_lost?(): OpusWasmDecodeResult;
   free?(): void;
 }
 
@@ -125,10 +129,18 @@ export class WaveyAudioDecoder {
     }
 
     if (this.wasmDec) {
-      const res = this.wasmDec.dec_frame(unit.data);
-      const samplesPerCh = res.decodedSize;
-      const planar = deinterleaveInt16(res.output, unit.channels, samplesPerCh);
-      res.free?.();
+      let planar: Float32Array[];
+      let samplesPerCh: number;
+      if (typeof this.wasmDec.dec_frame_f32 === 'function') {
+        const interleaved = this.wasmDec.dec_frame_f32(unit.data);
+        samplesPerCh = Math.floor(interleaved.length / unit.channels);
+        planar = deinterleaveFloat32(interleaved, unit.channels, samplesPerCh);
+      } else {
+        const res = this.wasmDec.dec_frame(unit.data);
+        samplesPerCh = res.decodedSize;
+        planar = deinterleaveInt16(res.output, unit.channels, samplesPerCh);
+        res.free?.();
+      }
       this.rememberTail(planar);
       return [
         {
@@ -164,8 +176,20 @@ export class WaveyAudioDecoder {
     return [this.conceal(unit.frames)];
   }
 
-  /** Smooth Packet Loss Concealment (PLC): exponentially decays the previous waveform tail so drops never click. */
+  /** Smooth Packet Loss Concealment (PLC): uses native SoundKit Opus CELT PLC when available, else tail-fade. */
   conceal(frames: number): DecodedPcmFrame {
+    if (this.wasmDec && typeof this.wasmDec.dec_lost === 'function') {
+      try {
+        const res = this.wasmDec.dec_lost();
+        const samplesPerCh = res.decodedSize;
+        const planar = deinterleaveInt16(res.output, this.opts.channels, samplesPerCh);
+        res.free?.();
+        this.rememberTail(planar);
+        return { channels: planar, sampleRate: this.opts.sampleRate, frames: samplesPerCh };
+      } catch {
+        // Fall through to waveform tail decay
+      }
+    }
     const out: Float32Array[] = [];
     for (let c = 0; c < this.opts.channels; c++) {
       const ch = new Float32Array(frames);
@@ -257,6 +281,16 @@ function deinterleaveInt16(interleaved: Int16Array, channels: 1 | 2, frames: num
   for (let i = 0; i < frames; i++) {
     for (let c = 0; c < channels; c++) {
       out[c]![i] = (interleaved[i * channels + c] ?? 0) / 32768;
+    }
+  }
+  return out;
+}
+
+function deinterleaveFloat32(interleaved: Float32Array, channels: 1 | 2, frames: number): Float32Array[] {
+  const out = Array.from({ length: channels }, () => new Float32Array(frames));
+  for (let i = 0; i < frames; i++) {
+    for (let c = 0; c < channels; c++) {
+      out[c]![i] = interleaved[i * channels + c] ?? 0;
     }
   }
   return out;

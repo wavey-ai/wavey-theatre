@@ -1,9 +1,11 @@
 import http from 'node:http';
 import { describe, expect, it } from 'vitest';
 import {
+  AbrController,
   CustomLlHlsLane,
   Vep1Reassembler,
   VideoCodecId,
+  WaveyAudioDecoder,
   buildInitSegment,
   buildMediaFragment,
   concatBytes,
@@ -242,5 +244,181 @@ describe('Real local HTTP Custom LL-HLS Server (Master ABR + MAP + Blocking Relo
     const master = parseMediaPlaylist(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=640x360\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\nhigh.m3u8\n`);
     expect(master.isMaster).toBe(true);
     expect(master.variants).toHaveLength(2);
+  });
+
+  it('AbrController reacts quickly to congestion drops and steps up smoothly after cooldown', () => {
+    let clock = 1000;
+    const variants = [
+      { bandwidth: 400_000, width: 640, height: 360, uri: 'low.m3u8' },
+      { bandwidth: 1_500_000, width: 1280, height: 720, uri: 'mid.m3u8' },
+      { bandwidth: 4_500_000, width: 1920, height: 1080, uri: 'high.m3u8' },
+    ];
+    const abr = new AbrController(variants, { initialBps: 7_000_000, now: () => clock });
+    expect(abr.currentVariant?.uri).toBe('high.m3u8');
+
+    // Simulate sudden bandwidth drop to ~600 kbps (75 KB downloaded over 1000 ms)
+    clock += 200;
+    abr.observe(75_000, 1000);
+    clock += 700;
+    const down = abr.observe(75_000, 1000);
+    expect(down?.switched).toBe(true);
+    expect(down?.reason).toBe('downgrade');
+    expect(down?.variant.uri).toBe('low.m3u8');
+
+    // Recover bandwidth to ~8 Mbps: should NOT immediately jump back during 3s cooldown
+    clock += 500;
+    const hold = abr.observe(100_000, 100);
+    expect(hold?.switched).toBe(false);
+
+    // After 3s cooldown + sustained high throughput -> steps up by ONE rung (low -> mid)
+    for (let i = 0; i < 12; i++) {
+      clock += 300;
+      const d = abr.observe(100_000, 100);
+      if (d?.switched) {
+        expect(d.reason).toBe('upgrade');
+        expect(d.variant.uri).toBe('mid.m3u8');
+        break;
+      }
+    }
+    expect(abr.currentVariant?.uri).toBe('mid.m3u8');
+  });
+
+  it('CustomLlHlsLane dynamically switches renditions live when part download throughput changes', async () => {
+    let clock = 1000;
+    let simulatedDelayMs = 220; // Slow first (~180 kbps on 5KB part -> forces downgrade to 300k)
+    const requestedPlaylists: string[] = [];
+    const switches: Array<{ fromBandwidth: number; toBandwidth: number; reason: string }> = [];
+
+    const payload5kb = new Uint8Array(5000).fill(0x42);
+    let seq = 0;
+
+    const fakeFetch: typeof fetch = (async (input) => {
+      await new Promise((r) => setTimeout(r, 2));
+      const url = String(input);
+      if (url.includes('master.m3u8')) {
+        return new Response(
+          '#EXTM3U\n' +
+            '#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=480x270\nlow.m3u8\n' +
+            '#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720\nmid.m3u8\n' +
+            '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\nhigh.m3u8\n',
+          { status: 200 },
+        );
+      }
+      if (url.includes('.m3u8')) {
+        const name = url.includes('low.m3u8') ? 'low' : url.includes('mid.m3u8') ? 'mid' : 'high';
+        requestedPlaylists.push(name);
+        seq += 1;
+        return new Response(
+          `#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-MEDIA-SEQUENCE:${seq}\n#EXT-X-PART-INF:PART-TARGET=0.05\n` +
+            `#EXT-X-PART:DURATION=0.05,URI="${name}-${seq}-0.m4s",INDEPENDENT=YES\n` +
+            `#EXT-X-PART:DURATION=0.05,URI="${name}-${seq}-1.m4s"\n`,
+          { status: 200 },
+        );
+      }
+      // Part fetch: advance virtual clock by simulatedDelayMs to model real bandwidth
+      clock += simulatedDelayMs;
+      return new Response(payload5kb, { status: 200 });
+    }) as typeof fetch;
+
+    const lane = new CustomLlHlsLane({
+      url: 'https://edge.wavey.test/live/2001/master.m3u8',
+      codec: 'pcm',
+      sampleRate: 48_000,
+      channels: 2,
+      frameUs: 20_000,
+      abr: { initialBps: 6_000_000, stepDownCooldownMs: 100, stepUpCooldownMs: 400 },
+      fetchImpl: fakeFetch,
+      now: () => clock,
+      sink: {
+        onUnits: () => {},
+        onLoss: () => {},
+        onArrivalGap: () => {},
+        onAbrSwitch: (info) => {
+          switches.push({ fromBandwidth: info.fromBandwidth, toBandwidth: info.toBandwidth, reason: info.reason });
+          if (info.reason === 'downgrade') {
+            // Now network recovers to fast 20 Mbps (5KB in 2ms)
+            simulatedDelayMs = 2;
+          }
+        },
+        onFailure: (f) => {
+          throw new Error(`Unexpected failure: ${f.message}`);
+        },
+      },
+    });
+
+    try {
+      await lane.start();
+      const deadline = Date.now() + 1500;
+      while (switches.length < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(requestedPlaylists[0]).toBe('high');
+      expect(switches[0]?.reason).toBe('downgrade');
+      expect(switches[0]?.toBandwidth).toBe(300_000);
+      expect(requestedPlaylists).toContain('low');
+      expect(switches.some((s) => s.reason === 'upgrade' && s.toBandwidth === 1_200_000)).toBe(true);
+    } finally {
+      lane.stop();
+    }
+  });
+
+  it('WaveyAudioDecoder uses SoundKit dec_frame_f32 and native dec_lost PLC for 1 ms opus-custom', async () => {
+    let lostCalls = 0;
+    const fakeWasm = {
+      Decoder: Object.assign(
+        class {
+          dec_frame() {
+            return { output: new Int16Array(96), decodedSize: 48 };
+          }
+        },
+        {
+          newCustom: (ch: number, frameSize: number) => {
+            expect(ch).toBe(2);
+            expect(frameSize).toBe(48);
+            return {
+              dec_frame: () => ({ output: new Int16Array(96), decodedSize: 48 }),
+              dec_frame_f32: (_pkt: Uint8Array) => {
+                const out = new Float32Array(96);
+                for (let i = 0; i < 48; i++) {
+                  out[i * 2] = 0.25;
+                  out[i * 2 + 1] = -0.25;
+                }
+                return out;
+              },
+              dec_lost: () => {
+                lostCalls += 1;
+                return { output: new Int16Array(96).fill(4096), decodedSize: 48 };
+              },
+            };
+          },
+        },
+      ),
+    };
+
+    const dec = new WaveyAudioDecoder({
+      codec: 'opus-custom',
+      sampleRate: 48_000,
+      channels: 2,
+      frameSamples: 48,
+      opusWasm: fakeWasm,
+    });
+    expect(await dec.init()).toBe('opus-wasm-custom');
+
+    const [frame] = await dec.decode({
+      codec: 'opus-custom',
+      data: new Uint8Array([0x01, 0x02, 0x03]),
+      sampleRate: 48_000,
+      channels: 2,
+      frames: 48,
+    });
+    expect(frame?.frames).toBe(48);
+    expect(frame?.channels[0]?.[0]).toBeCloseTo(0.25, 5);
+    expect(frame?.channels[1]?.[0]).toBeCloseTo(-0.25, 5);
+
+    const concealed = dec.conceal(48);
+    expect(lostCalls).toBe(1);
+    expect(concealed.frames).toBe(48);
+    expect(concealed.channels[0]?.[0]).toBeCloseTo(4096 / 32768, 4);
+    dec.close();
   });
 });
