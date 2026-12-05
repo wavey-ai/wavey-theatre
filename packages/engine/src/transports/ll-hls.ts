@@ -8,6 +8,7 @@
 //   - Instant live-edge resync() & HTTP 410/429 drain failover with X-Needletail-Alternate-Edges
 
 import { AudioSampleFormat } from '../aep1';
+import { AbrController, type AbrConfig } from '../abr';
 import { demuxFmp4Fragments, parseInitSegment, type ParsedInitSegment } from '../fmp4';
 import type { CodecKind } from '../types';
 import type { EncodedVideoUnit } from '../video/video-player';
@@ -219,6 +220,8 @@ export interface CustomLlHlsConfig {
   mode?: 'auto' | 'parts' | 'tail';
   /** Number of parts per Needletail /tail batch (default 1 for minimum latency). */
   tailParts?: number;
+  /** Optional ABR controller tuning for multivariant master playlists. */
+  abr?: AbrConfig;
   sink: TransportSink;
   fetchImpl?: typeof fetch;
   maxRetries?: number;
@@ -231,7 +234,9 @@ export class CustomLlHlsLane implements MediaTransport {
   private readonly cfg: CustomLlHlsConfig;
   private readonly fetchFn: typeof fetch;
   private readonly now: () => number;
+  private readonly masterUrl: string;
   private mediaPlaylistUrl: string;
+  private abr: AbrController | undefined;
   private abort = new AbortController();
   private stopped = false;
   private cursor: { msn: number; part: number } | null = null;
@@ -244,6 +249,7 @@ export class CustomLlHlsLane implements MediaTransport {
 
   constructor(cfg: CustomLlHlsConfig) {
     this.cfg = cfg;
+    this.masterUrl = cfg.url;
     this.mediaPlaylistUrl = cfg.url;
     this.fetchFn = cfg.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.now = cfg.now ?? (() => performance.now());
@@ -253,10 +259,11 @@ export class CustomLlHlsLane implements MediaTransport {
     let playlist = await this.fetchPlaylist(this.mediaPlaylistUrl);
     if (this.stopped) return;
 
-    // Resolve Multivariant / Master Playlist automatically (pick highest-bandwidth variant by default)
+    // Resolve Multivariant / Master Playlist automatically using AbrController
     if (playlist.isMaster && playlist.variants.length > 0) {
-      const sorted = playlist.variants.slice().sort((a, b) => b.bandwidth - a.bandwidth);
-      this.mediaPlaylistUrl = resolvePartUrl(this.mediaPlaylistUrl, sorted[0]!.uri);
+      this.abr = new AbrController(playlist.variants, { now: this.now, ...this.cfg.abr });
+      const chosen = this.abr.currentVariant ?? playlist.variants[0]!;
+      this.mediaPlaylistUrl = resolvePartUrl(this.masterUrl, chosen.uri);
       playlist = await this.fetchPlaylist(this.mediaPlaylistUrl);
       if (this.stopped) return;
     }
@@ -455,6 +462,7 @@ export class CustomLlHlsLane implements MediaTransport {
         continue;
       }
       const partUrl = resolvePartUrl(this.mediaPlaylistUrl, p.uri);
+      const tStart = this.now();
       const res = await this.fetchFn(partUrl, { signal: this.abort.signal });
       if (res.status === 410 || res.status === 429) this.handleEdgeControlStatus(res);
       if (!res.ok) {
@@ -462,8 +470,25 @@ export class CustomLlHlsLane implements MediaTransport {
         continue;
       }
       const buf = new Uint8Array(await res.arrayBuffer());
+      const dlMs = Math.max(1, this.now() - tStart);
       const behindMs = Math.round(Math.max(0, parts.length - 1 - i) * (p.durationS || partTargetS) * 1000);
       this.emitMediaBytes(buf, behindMs, p.publishedMs);
+
+      if (this.abr) {
+        const prevBw = this.abr.currentVariant?.bandwidth ?? 0;
+        const decision = this.abr.observe(buf.byteLength, dlMs);
+        if (decision?.switched) {
+          this.mediaPlaylistUrl = resolvePartUrl(this.masterUrl, decision.variant.uri);
+          this.resyncPending = true;
+          this.cfg.sink.onAbrSwitch?.({
+            fromBandwidth: prevBw,
+            toBandwidth: decision.variant.bandwidth,
+            estimatedBps: decision.estimatedBps,
+            reason: decision.reason,
+          });
+          return;
+        }
+      }
     }
   }
 

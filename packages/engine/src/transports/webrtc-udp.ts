@@ -35,6 +35,7 @@ export class WebRtcUdpLane implements MediaTransport {
   private gotMedia = false;
   private lastArrival: number | undefined;
   private lastDatagramAt = 0;
+  private lastEpochId: bigint | null = null;
   private timers: ReturnType<typeof setInterval>[] = [];
 
   constructor(cfg: WebRtcUdpConfig) {
@@ -190,6 +191,16 @@ export class WebRtcUdpLane implements MediaTransport {
     const epochs = this.reassembler.push(bytes);
     if (epochs.length === 0) return;
     this.gotMedia = true;
+
+    for (const ep of epochs) {
+      if (this.lastEpochId !== null && ep.epochId > this.lastEpochId + 1n) {
+        const gap = Math.min(8, Number(ep.epochId - this.lastEpochId - 1n));
+        if (gap > 0) this.cfg.sink.onLoss(gap);
+      }
+      if (this.lastEpochId === null || ep.epochId > this.lastEpochId) {
+        this.lastEpochId = ep.epochId;
+      }
+    }
 
     const units: EncodedAudioUnit[] = epochs.map((ep) => ({
       codec: payloadKindToCodec(ep.payloadKind, ep.frameCount, ep.sampleRate),
