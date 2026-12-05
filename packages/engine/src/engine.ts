@@ -22,6 +22,7 @@ import { WebTransportLane } from './transports/webtransport';
 import { WaveyVideoPlayer, type EncodedVideoUnit } from './video/video-player';
 import type {
   AudioMeterFrame,
+  BufferProfile,
   CodecKind,
   EdgeCandidate,
   ListenSession,
@@ -64,11 +65,56 @@ export interface EngineListeners {
   abrSwitch?: (info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }) => void;
 }
 
-const DEFAULT_BUFFER_MS: Record<TransportKind, number> = {
-  webtransport: 28,
-  'webrtc-udp': 45,
-  'll-hls': 85,
-  loopback: 36,
+interface BufferRecipeSpec {
+  udpInitMs: number;
+  hlsInitMs: number;
+  udpCapMs: number;
+  hlsCapMs: number;
+  slackMs: number;
+  hardOverMs: number;
+  headroomMs: number;
+  slowRate: number;
+  fastRate: number;
+}
+
+export const BUFFER_RECIPES: Readonly<Record<BufferProfile, BufferRecipeSpec>> = {
+  // Tight live monitoring / talkback: subtle ±1.2% glide keeps you pinned near the edge.
+  'ultra-low': {
+    udpInitMs: 24,
+    hlsInitMs: 85,
+    udpCapMs: 200,
+    hlsCapMs: 280,
+    slackMs: 90,
+    hardOverMs: 120,
+    headroomMs: 28,
+    slowRate: 0.988,
+    fastRate: 1.012,
+  },
+  // Adaptive Stable (default for music & video): pitch-locked ±0.15% (±2.6 cents, inaudible!),
+  // adapts up on jitter bursts and relaxes slowly during calm stretches.
+  adaptive: {
+    udpInitMs: 65,
+    hlsInitMs: 180,
+    udpCapMs: 420,
+    hlsCapMs: 650,
+    slackMs: 220,
+    hardOverMs: 280,
+    headroomMs: 55,
+    slowRate: 0.9985,
+    fastRate: 1.0015,
+  },
+  // Broadcast / Hi-Fi Zero-Warp: strict 1.000x sample-exact clock (zero speed-up or slow-down ever).
+  stable: {
+    udpInitMs: 180,
+    hlsInitMs: 420,
+    udpCapMs: 800,
+    hlsCapMs: 1200,
+    slackMs: 360,
+    hardOverMs: 480,
+    headroomMs: 90,
+    slowRate: 1.0,
+    fastRate: 1.0,
+  },
 };
 
 export class WaveyPlayerEngine {
@@ -95,7 +141,10 @@ export class WaveyPlayerEngine {
   private bytesWindow = 0;
   private bytesWindowAt = Date.now();
   private kbpsIn = 0;
-  private targetMs = 16;
+  private targetMs = 65;
+  private bufferProfile: BufferProfile = 'adaptive';
+  private lastCalmRelaxAt = Date.now();
+  private lastUnderrunAt = 0;
   private lastUnderruns = 0;
   private pushBatchCh: Float32Array[][] = [];
   private pushBatchFrames = 0;
@@ -121,6 +170,50 @@ export class WaveyPlayerEngine {
   setVolume(v: number): void {
     this.volume = Math.max(0, Math.min(1, v));
     this.worklet?.port.postMessage({ t: 'volume', value: this.volume });
+  }
+
+  getBufferProfile(): BufferProfile {
+    return this.bufferProfile;
+  }
+
+  /** Switches buffering recipe live without disconnecting or interrupting playback. */
+  setBufferProfile(profile: BufferProfile): void {
+    this.bufferProfile = profile;
+    const isHls = this.activeTransport?.kind === 'll-hls';
+    const recipe = BUFFER_RECIPES[profile];
+    const initMs = this.loopbackTimer ? 36 : isHls ? recipe.hlsInitMs : recipe.udpInitMs;
+    const capMs = isHls ? recipe.hlsCapMs : recipe.udpCapMs;
+    this.targetMs = Math.max(initMs, Math.min(capMs, initMs));
+    this.peakGapMs = 0;
+    this.lastCalmRelaxAt = Date.now();
+    this.pushRecipeToWorklet();
+  }
+
+  private recipeInitMs(kind: TransportKind): number {
+    if (kind === 'loopback') return 36;
+    const r = BUFFER_RECIPES[this.bufferProfile];
+    return kind === 'll-hls' ? r.hlsInitMs : r.udpInitMs;
+  }
+
+  private recipeCapMs(): number {
+    const r = BUFFER_RECIPES[this.bufferProfile];
+    return this.activeTransport?.kind === 'll-hls' ? r.hlsCapMs : r.udpCapMs;
+  }
+
+  private pushRecipeToWorklet(): void {
+    if (!this.worklet) return;
+    const r = BUFFER_RECIPES[this.bufferProfile];
+    const targetFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
+    const slackFrames = Math.max(targetFrames, Math.round((r.slackMs * this.currentSampleRate) / 1000));
+    const hardOverFrames = Math.round((r.hardOverMs * this.currentSampleRate) / 1000);
+    this.worklet.port.postMessage({
+      t: 'recipe',
+      target: targetFrames,
+      slack: slackFrames,
+      slowRate: r.slowRate,
+      fastRate: r.fastRate,
+      hardOver: hardOverFrames,
+    });
   }
 
   /** Attaches the <canvas> element where decoded WebCodecs video frames are painted. */
@@ -163,7 +256,7 @@ export class WaveyPlayerEngine {
     this.currentSampleRate = opts.sampleRate ?? 48_000;
     this.currentChannels = opts.channels ?? 2;
     this.currentFrameUs = opts.frameUs ?? 20_000;
-    this.targetMs = DEFAULT_BUFFER_MS['ll-hls'];
+    this.targetMs = this.recipeInitMs('ll-hls');
     this.activeEdge = {
       node: opts.edgeNode ?? new URL(playlistUrl).host,
       region: opts.edgeRegion ?? 'direct',
@@ -219,7 +312,7 @@ export class WaveyPlayerEngine {
     this.currentSampleRate = opts.sampleRate ?? 48_000;
     this.currentChannels = opts.channels ?? 2;
     this.currentFrameUs = opts.frameUs ?? (this.currentCodec === 'opus-custom' ? 1_000 : 10_000);
-    this.targetMs = DEFAULT_BUFFER_MS['webrtc-udp'];
+    this.targetMs = this.recipeInitMs('webrtc-udp');
     this.activeEdge = {
       node: opts.edgeNode ?? new URL(whepUrl).host,
       region: opts.edgeRegion ?? 'direct',
@@ -307,7 +400,7 @@ export class WaveyPlayerEngine {
     this.currentChannels = 2;
     this.currentFrameUs = 10_000; // 10 ms epochs (480 samples)
     this.currentBitrateKbps = this.currentCodec === 'pcm' ? 2304 : 256;
-    this.targetMs = DEFAULT_BUFFER_MS.loopback;
+    this.targetMs = this.recipeInitMs('loopback');
     this.activeEdge = {
       node: opts.edgeNode ?? 'gb-lon-1',
       region: opts.edgeRegion ?? 'gb-lon',
@@ -556,17 +649,22 @@ export class WaveyPlayerEngine {
       URL.revokeObjectURL(url);
     }
 
+    const r = BUFFER_RECIPES[this.bufferProfile];
     const targetFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
-    const slackFrames = Math.max(targetFrames * 2, Math.round((90 * this.currentSampleRate) / 1000));
+    const slackFrames = Math.max(targetFrames, Math.round((r.slackMs * this.currentSampleRate) / 1000));
+    const hardOverFrames = Math.round((r.hardOverMs * this.currentSampleRate) / 1000);
     const node = new AudioWorkletNode(ctx, WORKLET_PROCESSOR_NAME, {
       numberOfInputs: 0,
       numberOfOutputs: 1,
       outputChannelCount: [this.currentChannels],
       processorOptions: {
         channels: this.currentChannels,
-        capacityFrames: this.currentSampleRate * 2,
+        capacityFrames: this.currentSampleRate * 3,
         targetFrames,
         slackFrames,
+        slowRate: r.slowRate,
+        fastRate: r.fastRate,
+        hardOverFrames,
         volume: this.volume,
       },
     });
@@ -584,9 +682,8 @@ export class WaveyPlayerEngine {
         const lane = this.buildTransport(kind, edge, cfg);
         if (!lane) continue;
         try {
-          this.targetMs = cfg.targetMs ?? DEFAULT_BUFFER_MS[kind];
-          const targetFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
-          this.worklet?.port.postMessage({ t: 'target', target: targetFrames, slack: targetFrames * 2 });
+          this.targetMs = cfg.targetMs ?? this.recipeInitMs(kind);
+          this.pushRecipeToWorklet();
           await lane.start();
           const prevEdge = this.activeEdge?.node;
           this.activeTransport = lane;
@@ -794,13 +891,24 @@ export class WaveyPlayerEngine {
       this.peakGapMs = gapMs;
       this.peakGapAt = now;
     }
-    const maxCapMs = this.activeTransport?.kind === 'll-hls' ? 280 : 200;
-    const desiredMs = Math.min(maxCapMs, Math.ceil(this.peakGapMs + 40));
+    const r = BUFFER_RECIPES[this.bufferProfile];
+    const maxCapMs = this.recipeCapMs();
+    const desiredMs = Math.min(maxCapMs, Math.ceil(this.peakGapMs + r.headroomMs));
     if (desiredMs > this.targetMs) {
       this.targetMs = desiredMs;
-      const targetFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
-      const slackFrames = Math.max(targetFrames * 2, Math.round((160 * this.currentSampleRate) / 1000));
-      this.worklet?.port.postMessage({ t: 'target', target: targetFrames, slack: slackFrames });
+      this.pushRecipeToWorklet();
+    } else if (
+      this.bufferProfile === 'adaptive' &&
+      now - this.lastUnderrunAt > 12_000 &&
+      now - this.lastCalmRelaxAt > 12_000
+    ) {
+      const floorMs = this.recipeInitMs(this.activeTransport?.kind ?? 'll-hls');
+      const calmTarget = Math.max(floorMs, Math.ceil(this.peakGapMs + r.headroomMs));
+      if (this.targetMs > calmTarget + 10) {
+        this.targetMs = Math.max(calmTarget, this.targetMs - 10);
+        this.lastCalmRelaxAt = now;
+        this.pushRecipeToWorklet();
+      }
     }
   }
 
@@ -842,17 +950,16 @@ export class WaveyPlayerEngine {
     if (m.state === 'playing' && this.state !== 'playing') this.setState('playing');
     if (m.playingPts !== undefined) this.lastAudioPtsSamples = m.playingPts;
 
-    // Self-healing fallback: if an underrun still occurs (e.g. before onArrivalGap fires),
-    // jump immediately above the observed peak gap (or +25 ms) capped at 200 ms.
+    // Self-healing fallback: if an underrun still occurs, expand cushion cleanly within recipe bounds.
     if (m.underruns > this.lastUnderruns && !this.loopbackTimer) {
       this.lastUnderruns = m.underruns;
-      const maxCapMs = this.activeTransport?.kind === 'll-hls' ? 280 : 200;
-      const nextTarget = Math.min(maxCapMs, Math.max(this.targetMs + 25, Math.ceil(this.peakGapMs + 40)));
+      this.lastUnderrunAt = Date.now();
+      const r = BUFFER_RECIPES[this.bufferProfile];
+      const maxCapMs = this.recipeCapMs();
+      const nextTarget = Math.min(maxCapMs, Math.max(this.targetMs + 35, Math.ceil(this.peakGapMs + r.headroomMs)));
       if (nextTarget > this.targetMs) {
         this.targetMs = nextTarget;
-        const targetFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
-        const slackFrames = Math.max(targetFrames * 2, Math.round((160 * this.currentSampleRate) / 1000));
-        this.worklet?.port.postMessage({ t: 'target', target: targetFrames, slack: slackFrames });
+        this.pushRecipeToWorklet();
       }
     }
     this.listeners.meter?.(m.meter);
@@ -878,6 +985,7 @@ export class WaveyPlayerEngine {
       latencyMs,
       bufferMs,
       targetMs: this.targetMs,
+      bufferProfile: this.bufferProfile,
       jitterMs: Math.round(this.jitterMs * 10) / 10,
       underruns: m.underruns,
       raptorqRepairs: this.raptorqRepairs,

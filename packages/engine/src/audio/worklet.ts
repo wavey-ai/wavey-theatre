@@ -117,16 +117,19 @@ class PlanarRing {
 }
 
 class PlayoutController {
-  constructor(targetFrames, slackFrames) {
+  constructor(targetFrames, slackFrames, slowRate, fastRate, hardOverFrames) {
     this.target = targetFrames;
     this.slack = slackFrames;
+    this.slowRate = typeof slowRate === 'number' ? slowRate : 0.9985;
+    this.fastRate = typeof fastRate === 'number' ? fastRate : 1.0015;
+    this.hardOver = typeof hardOverFrames === 'number' ? hardOverFrames : 13440;
     this.state = 'buffering';
     this.underruns = 0;
     this.droppedFrames = 0;
     this.playedFrames = 0;
     this.firstAudioAt = -1;
     this.fadeInLeft = 0;
-    this.fadeInTotal = 64;
+    this.fadeInTotal = 192;
     this.fracRef = { v: 0 };
   }
   render(ring, outputs, frames) {
@@ -145,23 +148,22 @@ class PlayoutController {
       if (this.firstAudioAt < 0) this.firstAudioAt = ring.readTotal;
     }
     const maxAllowed = this.target + this.slack;
-    // Only hard-skip on huge runaway backlog (> target + slack + 250ms); moderate bursts glide back via 1.04x catch-up.
-    const hardLimit = maxAllowed + 12000;
+    const hardLimit = maxAllowed + this.hardOver;
     if (ring.size > hardLimit) {
       this.droppedFrames += ring.skip(ring.size - this.target);
       this.fracRef.v = 0;
-      this.fadeInLeft = Math.max(this.fadeInLeft, 32);
+      this.fadeInLeft = Math.max(this.fadeInLeft, 192);
     }
     let got;
     const deficit = this.target - ring.size;
-    if (deficit > 960 && ring.size >= frames + 4) {
-      // Proactive cushion growth: gently time-scale at 0.92x (or 0.96x for small deficit) to build jitter headroom with zero clicks.
-      const rate = deficit > 2400 ? 0.90 : 0.95;
-      got = ring.readResampled(outputs, frames, rate, this.fracRef);
-    } else if (ring.size > maxAllowed && ring.size >= frames + 8) {
-      // Smoothly glide down transient burst backlog at 1.04x without hard-chopping audio.
-      got = ring.readResampled(outputs, frames, 1.04, this.fracRef);
+    if (this.slowRate < 0.9999 && deficit > 960 && ring.size >= frames + 4) {
+      // Recipe-controlled gentle cushion growth (Adaptive: 0.9985x = +-2.6 cents inaudible; Ultra-Low: 0.988x).
+      got = ring.readResampled(outputs, frames, this.slowRate, this.fracRef);
+    } else if (this.fastRate > 1.0001 && ring.size > maxAllowed && ring.size >= frames + 8) {
+      // Recipe-controlled gentle catch-up (Adaptive: 1.0015x inaudible; Ultra-Low: 1.012x).
+      got = ring.readResampled(outputs, frames, this.fastRate, this.fracRef);
     } else {
+      // Strict 1.000x bit-exact sample copy (always used by Stable, and inside target band for Adaptive/Ultra-Low).
       this.fracRef.v = 0;
       got = ring.read(outputs, frames);
     }
@@ -227,7 +229,7 @@ class WaveyTheatreProcessor extends AudioWorkletProcessor {
     super();
     const o = options.processorOptions;
     this.ring = new PlanarRing(o.channels, o.capacityFrames);
-    this.ctl = new PlayoutController(o.targetFrames, o.slackFrames);
+    this.ctl = new PlayoutController(o.targetFrames, o.slackFrames, o.slowRate, o.fastRate, o.hardOverFrames);
     this.marks = new TimeMarks(sampleRate);
     this.gain = typeof o.volume === 'number' ? o.volume : 1;
     this.lastStatsAt = -1;
@@ -251,6 +253,12 @@ class WaveyTheatreProcessor extends AudioWorkletProcessor {
     } else if (m.t === 'target') {
       this.ctl.target = m.target;
       this.ctl.slack = m.slack;
+    } else if (m.t === 'recipe') {
+      this.ctl.target = m.target;
+      this.ctl.slack = m.slack;
+      this.ctl.slowRate = m.slowRate;
+      this.ctl.fastRate = m.fastRate;
+      this.ctl.hardOver = m.hardOver;
     } else if (m.t === 'trim') {
       const extra = this.ring.size - m.keep;
       if (extra > 0) this.ctl.droppedFrames += this.ring.skip(extra);

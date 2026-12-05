@@ -4,6 +4,8 @@ export type TransportKind = 'webtransport' | 'webrtc-udp' | 'll-hls' | 'loopback
 
 export type TransportPreference = 'auto' | 'webtransport' | 'webrtc-udp' | 'll-hls';
 
+export type BufferProfile = 'ultra-low' | 'adaptive' | 'stable';
+
 export type CodecKind = 'opus-custom' | 'opus' | 'flac' | 'pcm' | 'aac';
 
 export type PlayerState = 'idle' | 'connecting' | 'buffering' | 'playing' | 'moving' | 'stopped' | 'failed';
@@ -93,6 +95,8 @@ export interface SignalPathTelemetry {
   bufferMs: number;
   /** Adaptive target buffer in ms. */
   targetMs: number;
+  /** Active buffering recipe ('ultra-low' | 'adaptive' | 'stable'). */
+  bufferProfile?: BufferProfile;
   /** Inter-packet arrival jitter estimate in ms. */
   jitterMs: number;
   /** Cumulative underruns since play started. */

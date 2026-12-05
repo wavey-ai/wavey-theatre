@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   WaveyPlayerEngine,
   type AudioMeterFrame,
+  type BufferProfile,
   type CodecKind,
   type FlacWasmModule,
   type OpusWasmModule,
@@ -65,6 +66,12 @@ const TRANSPORTS: { id: TransportPreference; label: string }[] = [
   { id: 'auto', label: 'Auto' },
   { id: 'webrtc-udp', label: 'WebRTC UDP' },
   { id: 'll-hls', label: 'LL-HLS' },
+];
+
+const BUFFER_PROFILES: { id: BufferProfile; label: string; tip: string }[] = [
+  { id: 'ultra-low', label: 'Ultra-Low', tip: 'Lowest latency (±1.2% catch-up glide for live monitoring)' },
+  { id: 'adaptive', label: 'Adaptive', tip: 'Adaptive Stable: pitch-locked (±0.15% inaudible), auto-adapts to jitter' },
+  { id: 'stable', label: 'Stable', tip: 'Zero-warp bit-exact 1.000x clock with generous jitter cushion' },
 ];
 
 const DEFAULT_GLOBAL_EDGES: MeshEdgeInfo[] = [
@@ -182,6 +189,10 @@ export function App() {
 
   const [view, setView] = useState<TheatreView>(initialParams.get('view') === 'signal' ? 'signal' : 'stage');
   const [transport, setTransport] = useState<TransportPreference>('auto');
+  const initialBuf = initialParams.get('buffer');
+  const [bufferProfile, setBufferProfile] = useState<BufferProfile>(
+    initialBuf === 'ultra-low' || initialBuf === 'stable' || initialBuf === 'adaptive' ? initialBuf : 'adaptive',
+  );
   const [refCodec, setRefCodec] = useState<ReferenceCodec>(inferInitialRefCodec(initialProgrammeId, boot));
   const [state, setState] = useState<PlayerState>('idle');
   const [telemetry, setTelemetry] = useState<SignalPathTelemetry | null>(null);
@@ -202,6 +213,7 @@ export function App() {
 
   useEffect(() => {
     const engine = new WaveyPlayerEngine();
+    engine.setBufferProfile(bufferProfile);
     engineRef.current = engine;
     if (videoCanvasRef.current) engine.setVideoCanvas(videoCanvasRef.current);
     (window as unknown as { __waveyEngine?: WaveyPlayerEngine }).__waveyEngine = engine;
@@ -481,6 +493,11 @@ export function App() {
     drawIdleScope(audioCanvasRef.current);
   }
 
+  function handleSelectBufferProfile(next: BufferProfile) {
+    setBufferProfile(next);
+    engineRef.current?.setBufferProfile(next);
+  }
+
   function handleSelectTransport(next: TransportPreference) {
     setTransport(next);
     if (isActive) {
@@ -562,6 +579,18 @@ export function App() {
         </div>
 
         <div className="header-actions">
+          <div className="buffer-switch" role="group" aria-label="Buffering recipe">
+            {BUFFER_PROFILES.map((bp) => (
+              <button
+                key={bp.id}
+                className={bufferProfile === bp.id ? 'active' : ''}
+                onClick={() => handleSelectBufferProfile(bp.id)}
+                title={bp.tip}
+              >
+                {bp.label}
+              </button>
+            ))}
+          </div>
           {!isCustomProgramme && (
             <div className="codec-switch" role="group" aria-label="Live mesh stream codec">
               <button
