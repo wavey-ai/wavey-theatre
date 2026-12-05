@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import {
   WaveyPlayerEngine,
   type AudioMeterFrame,
+  type CodecKind,
+  type OpusWasmModule,
   type PlayerState,
   type SignalPathTelemetry,
   type TransportPreference,
@@ -53,10 +55,10 @@ interface WaveyPlayBootstrap {
 }
 
 type TheatreView = 'stage' | 'signal';
+type ReferenceCodec = 'opus-custom' | 'flac';
 
 const TRANSPORTS: { id: TransportPreference; label: string }[] = [
   { id: 'auto', label: 'Auto' },
-  { id: 'webtransport', label: 'WebTransport' },
   { id: 'webrtc-udp', label: 'WebRTC UDP' },
   { id: 'll-hls', label: 'LL-HLS' },
 ];
@@ -74,6 +76,27 @@ const DEFAULT_GLOBAL_EDGES: MeshEdgeInfo[] = [
   { id: 'ap-west-1', region: 'ap-west', site: 'Mumbai', host: 'ap-west-1.edge.wavey.io', origin: 'https://ap-west-1.edge.wavey.io:19444', healthy: true },
   { id: 'ap-southeast-1', region: 'ap-southeast', site: 'Sydney', host: 'ap-southeast-1.edge.wavey.io', origin: 'https://ap-southeast-1.edge.wavey.io:19444', healthy: true },
 ];
+
+let opusWasmPromise: Promise<OpusWasmModule> | null = null;
+
+async function loadSoundKitOpusWasm(): Promise<OpusWasmModule> {
+  if (opusWasmPromise) return opusWasmPromise;
+  opusWasmPromise = (async () => {
+    const base = window.location.pathname.startsWith('/play') ? '/play/soundkit-opus' : '/soundkit-opus';
+    const mod = (await import(/* @vite-ignore */ `${base}/soundkit_opus.js`)) as {
+      default: (input?: string | URL) => Promise<unknown>;
+      Decoder: OpusWasmModule['Decoder'];
+    };
+    await mod.default(`${base}/soundkit_opus_bg.wasm`);
+    return { Decoder: mod.Decoder };
+  })();
+  try {
+    return await opusWasmPromise;
+  } catch (err) {
+    opusWasmPromise = null;
+    throw err;
+  }
+}
 
 function getPlayBootstrap(): WaveyPlayBootstrap | null {
   if (typeof window === 'undefined') return null;
@@ -112,6 +135,11 @@ function readInitialProgrammeId(boot: WaveyPlayBootstrap | null): string {
   return '';
 }
 
+function inferInitialRefCodec(programmeId: string, boot: WaveyPlayBootstrap | null): ReferenceCodec {
+  if (programmeId === 'flac' || programmeId === '2001' || boot?.programme?.codec === 'flac') return 'flac';
+  return 'opus-custom';
+}
+
 export function App() {
   const boot = getPlayBootstrap();
   const initialParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
@@ -130,6 +158,7 @@ export function App() {
 
   const [view, setView] = useState<TheatreView>(initialParams.get('view') === 'signal' ? 'signal' : 'stage');
   const [transport, setTransport] = useState<TransportPreference>('auto');
+  const [refCodec, setRefCodec] = useState<ReferenceCodec>(inferInitialRefCodec(initialProgrammeId, boot));
   const [state, setState] = useState<PlayerState>('idle');
   const [telemetry, setTelemetry] = useState<SignalPathTelemetry | null>(null);
   const [latency4s, setLatency4s] = useState<{ avg: number; min: number; max: number } | null>(null);
@@ -145,7 +174,6 @@ export function App() {
   const [selectedEdges, setSelectedEdges] = useState<string[]>(initialPinned);
   const [volume, setVolume] = useState(0.9);
   const [muted, setMuted] = useState(false);
-  const [playMode, setPlayMode] = useState<'none' | 'live' | 'reference'>('none');
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -169,7 +197,6 @@ export function App() {
           win.push({ at: now, ms: t.latencyMs });
           const cutoff = now - 4000;
           while (win.length > 0 && win[0]!.at < cutoff) win.shift();
-          // Update the displayed 4s average at a calm 2 Hz cadence so it's always easy to read
           if (now - lastLatencyUiAtRef.current >= 500 || win.length === 1) {
             lastLatencyUiAtRef.current = now;
             let sum = 0;
@@ -202,14 +229,12 @@ export function App() {
     };
   }, []);
 
-  // Redraw ambient canvas cleanly when switching back to stage view
   useEffect(() => {
     if (view === 'stage' && !meter) {
       drawIdleScope(audioCanvasRef.current);
     }
   }, [view, meter]);
 
-  // Load live 11-region RTTs from Cloudflare Anycast router when not already SSR-bootstrapped
   useEffect(() => {
     if (boot?.edges && boot.edges.length > 0) return;
     if (typeof window !== 'undefined' && (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost')) {
@@ -233,155 +258,206 @@ export function App() {
     (selectedEdges.length > 0 ? meshEdges.find((e) => e.id === selectedEdges[0]) : undefined) ?? nearestEdge;
   const isActive = state === 'playing' || state === 'buffering' || state === 'connecting';
   const hasVideo = Boolean(telemetry?.video?.decodedFrames);
-  const displayTitle =
-    programmeInfo && programmeInfo.requestedId === programmeId.trim() && programmeInfo.foundInDb
+  const isCustomProgramme =
+    Boolean(programmeId.trim()) &&
+    !['opus', 'flac', '2001', '3001'].includes(programmeId.trim().toLowerCase());
+  const displayTitle = isCustomProgramme
+    ? programmeInfo && programmeInfo.requestedId === programmeId.trim() && programmeInfo.foundInDb
       ? programmeInfo.name
-      : programmeId.trim() || '';
+      : programmeId.trim()
+    : '';
   const activeTransportTag = formatTransportTag(telemetry?.transport ?? transport);
 
   async function handleConnectLive(
     overrideTransport?: TransportPreference,
     overrideEdges?: string[],
+    overrideRefCodec?: ReferenceCodec,
   ) {
     setError('');
+    latencyWindowRef.current = [];
+    setLatency4s(null);
     if (!engineRef.current) return;
     if (videoCanvasRef.current) engineRef.current.setVideoCanvas(videoCanvasRef.current);
+
     const activeTransport = overrideTransport ?? transport;
     const activeEdges = overrideEdges ?? selectedEdges;
+    const chosenRefCodec = overrideRefCodec ?? refCodec;
+    const targetEdge =
+      (activeEdges.length > 0 ? meshEdges.find((e) => e.id === activeEdges[0]) : undefined) ?? nearestEdge;
 
+    // 1. Direct URL override
     if (directUrl.trim()) {
-      setPlayMode('live');
       try {
-        if (activeTransport === 'webrtc-udp') {
-          await engineRef.current.connectDirectWebRtcUdp(directUrl.trim(), {
-            ...(ticket.trim() ? { edgeTicket: ticket.trim() } : {}),
+        const opusWasm = await loadSoundKitOpusWasm().catch(() => undefined);
+        if (activeTransport === 'll-hls') {
+          await engineRef.current.connectDirectLlHls(directUrl.trim(), {
+            codec: chosenRefCodec,
+            sampleRate: 48_000,
+            channels: 2,
+            frameUs: 1_000,
+            ...(opusWasm ? { opusWasm } : {}),
             canvas: videoCanvasRef.current,
           });
         } else {
-          await engineRef.current.connectDirectLlHls(directUrl.trim(), { canvas: videoCanvasRef.current });
+          await engineRef.current.connectDirectWebRtcUdp(directUrl.trim(), {
+            ...(ticket.trim() ? { edgeTicket: ticket.trim() } : {}),
+            codec: chosenRefCodec,
+            sampleRate: 48_000,
+            channels: 2,
+            frameUs: 1_000,
+            ...(opusWasm ? { opusWasm } : {}),
+            canvas: videoCanvasRef.current,
+          });
         }
         return;
       } catch (err) {
-        setPlayMode('none');
         setError(err instanceof Error ? err.message : String(err));
         return;
       }
     }
 
+    // 2. Listener JWT via POST /v1/listen
     if (token.trim()) {
-      setPlayMode('live');
       try {
+        const opusWasm = await loadSoundKitOpusWasm().catch(() => undefined);
         await engineRef.current.connect({
           apiUrl: apiUrl.trim() || 'https://api.wavey.io',
           token: token.trim(),
           ...(programmeId.trim() ? { stream: programmeId.trim() } : {}),
           transport: activeTransport,
+          ...(opusWasm ? { opusWasm } : {}),
           ...(activeEdges.length > 0 ? { edges: activeEdges } : {}),
         });
       } catch (err) {
-        setPlayMode('none');
         setError(err instanceof Error ? err.message : String(err));
       }
       return;
     }
 
+    // 3. Offline localhost E2E test harness fallback (when no live mesh ticket is present on localhost)
+    const isLocalhost =
+      typeof window !== 'undefined' &&
+      (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
+    if (isLocalhost && !ticket.trim() && !programmeId.trim()) {
+      await engineRef.current.startLoopback({
+        transportLabel: activeTransport === 'auto' ? 'webtransport' : activeTransport,
+        edgeNode: targetEdge?.id ?? 'gb-lon-1',
+        edgeRegion: targetEdge?.region ?? 'gb-lon',
+      });
+      return;
+    }
+
+    // 4. REAL LIVE 11-REGION NEEDLETAIL MESH STREAM (Opus 1ms 3001 or FLAC 2001 or Programme ULID)!
     const cleanId = programmeId.trim();
-    if (cleanId) {
-      setPlayMode('live');
-      const targetStream =
-        programmeInfo && programmeInfo.requestedId === cleanId ? programmeInfo.meshStreamId : cleanId;
-      const pinned = activeEdges.length > 0 ? meshEdges.find((e) => e.id === activeEdges[0]) : undefined;
-      const baseOrigin = pinned?.origin ?? edgeRouterUrl;
-      const tQuery = ticket.trim() ? `?t=${encodeURIComponent(ticket.trim())}` : '';
-      try {
-        if (activeTransport === 'll-hls') {
-          await engineRef.current.connectDirectLlHls(
-            `${baseOrigin}/live/${encodeURIComponent(targetStream)}/master.m3u8${tQuery}`,
-            { canvas: videoCanvasRef.current },
-          );
-        } else {
+    const targetStream = isCustomProgramme
+      ? programmeInfo && programmeInfo.requestedId === cleanId
+        ? programmeInfo.meshStreamId
+        : cleanId
+      : chosenRefCodec === 'flac'
+        ? '2001'
+        : '3001';
+    const codec: CodecKind = isCustomProgramme
+      ? ((programmeInfo?.codec as CodecKind | undefined) ?? chosenRefCodec)
+      : chosenRefCodec;
+    const frameUs = isCustomProgramme ? (programmeInfo?.frameUs ?? 1_000) : 1_000;
+    const edgeOrigin = targetEdge?.origin ?? edgeRouterUrl;
+    const tQuery = ticket.trim() ? `?t=${encodeURIComponent(ticket.trim())}` : '';
+
+    try {
+      const opusWasm = codec === 'opus-custom' || codec === 'opus' ? await loadSoundKitOpusWasm() : undefined;
+      if (activeTransport === 'll-hls') {
+        await engineRef.current.connectDirectLlHls(
+          `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/stream.m3u8${tQuery}`,
+          {
+            codec,
+            sampleRate: 48_000,
+            channels: 2,
+            frameUs,
+            mode: 'tail',
+            tailParts: 20,
+            ...(opusWasm ? { opusWasm } : {}),
+            ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region } : {}),
+            canvas: videoCanvasRef.current,
+          },
+        );
+      } else {
+        // Real WebRTC Unreliable UDP DataChannel (UDP 19445) straight to the chosen edge!
+        try {
           await engineRef.current.connectDirectWebRtcUdp(
-            `${baseOrigin}/rtc/${encodeURIComponent(targetStream)}${tQuery}`,
+            `${edgeOrigin}/rtc/${encodeURIComponent(targetStream)}${tQuery}`,
             {
               ...(ticket.trim() ? { edgeTicket: ticket.trim() } : {}),
+              codec,
+              sampleRate: 48_000,
+              channels: 2,
+              frameUs,
+              ...(opusWasm ? { opusWasm } : {}),
+              ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region } : {}),
               canvas: videoCanvasRef.current,
             },
           );
+        } catch (rtcErr) {
+          // On 'auto', fall back seamlessly to Needletail LL-HLS if UDP 19445 is blocked by a strict firewall
+          if (activeTransport === 'auto') {
+            await engineRef.current.connectDirectLlHls(
+              `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/stream.m3u8${tQuery}`,
+              {
+                codec,
+                sampleRate: 48_000,
+                channels: 2,
+                frameUs,
+                mode: 'tail',
+                tailParts: 20,
+                ...(opusWasm ? { opusWasm } : {}),
+                ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region } : {}),
+                canvas: videoCanvasRef.current,
+              },
+            );
+          } else {
+            throw rtcErr;
+          }
         }
-        return;
-      } catch (err) {
-        setPlayMode('none');
-        setError(err instanceof Error ? err.message : String(err));
-        return;
       }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
-
-    // No programme configured yet: audition local 48 kHz studio reference audio cleanly
-    await handleStartReferenceAudio(activeTransport, activeEdges);
-  }
-
-  async function handleStartReferenceAudio(
-    overrideTransport?: TransportPreference,
-    overrideEdges?: string[],
-  ) {
-    setError('');
-    if (!engineRef.current) return;
-    setPlayMode('reference');
-    const activeTransport = overrideTransport ?? transport;
-    const activeEdges = overrideEdges ?? selectedEdges;
-    const picked = activeEdges[0];
-    const edgeInfo = meshEdges.find((e) => e.id === picked) ?? nearestEdge;
-    await engineRef.current.startLoopback({
-      transportLabel: activeTransport === 'auto' ? 'webtransport' : activeTransport,
-      edgeNode: edgeInfo?.id ?? 'gb-lon-1',
-      edgeRegion: edgeInfo?.region ?? 'gb-lon',
-    });
   }
 
   function handleStop() {
-    setPlayMode('none');
     engineRef.current?.stop();
     setMeter(null);
+    latencyWindowRef.current = [];
+    setLatency4s(null);
     drawIdleScope(audioCanvasRef.current);
   }
 
   function handleSelectTransport(next: TransportPreference) {
     setTransport(next);
-    if (!isActive) return;
-    if (playMode === 'reference') {
-      engineRef.current?.setLoopbackMeta({
-        transportLabel: next === 'auto' ? 'webtransport' : next,
-      });
-    } else if (playMode === 'live') {
-      void handleConnectLive(next, selectedEdges);
+    if (isActive) {
+      void handleConnectLive(next, selectedEdges, refCodec);
+    }
+  }
+
+  function handleSelectRefCodec(next: ReferenceCodec) {
+    setRefCodec(next);
+    if (isActive) {
+      void handleConnectLive(transport, selectedEdges, next);
     }
   }
 
   function toggleEdge(id: string) {
     const nextEdges = selectedEdges.includes(id) ? [] : [id];
     setSelectedEdges(nextEdges);
-    if (!isActive) return;
-    const picked = nextEdges[0];
-    const edgeInfo = meshEdges.find((e) => e.id === picked) ?? nearestEdge;
-    if (playMode === 'reference') {
-      engineRef.current?.setLoopbackMeta({
-        edgeNode: edgeInfo?.id ?? 'gb-lon-1',
-        edgeRegion: edgeInfo?.region ?? 'gb-lon',
-      });
-    } else if (playMode === 'live') {
-      void handleConnectLive(transport, nextEdges);
+    if (isActive) {
+      void handleConnectLive(transport, nextEdges, refCodec);
     }
   }
 
   function handlePrimaryPlayToggle() {
     if (isActive) {
       handleStop();
-    } else if (directUrl.trim() || token.trim() || (programmeId.trim() && ticket.trim())) {
-      void handleConnectLive();
-    } else if (programmeId.trim()) {
-      void handleConnectLive();
     } else {
-      void handleStartReferenceAudio();
+      void handleConnectLive();
     }
   }
 
@@ -436,6 +512,22 @@ export function App() {
         </div>
 
         <div className="header-actions">
+          {!isCustomProgramme && (
+            <div className="codec-switch" role="group" aria-label="Live mesh stream codec">
+              <button
+                className={refCodec === 'opus-custom' ? 'active' : ''}
+                onClick={() => handleSelectRefCodec('opus-custom')}
+              >
+                Opus 1ms
+              </button>
+              <button
+                className={refCodec === 'flac' ? 'active' : ''}
+                onClick={() => handleSelectRefCodec('flac')}
+              >
+                FLAC
+              </button>
+            </div>
+          )}
           {activeEdgeDisplay && (
             <span className="edge-whisper num">
               {activeEdgeDisplay.region}
@@ -534,10 +626,10 @@ export function App() {
             <div className="transport-group">
               <span className="format-whisper num">
                 {telemetry
-                  ? `${activeTransportTag} · ${telemetry.codec.toUpperCase()} · ${telemetry.sampleRate / 1000} kHz${
+                  ? `${activeTransportTag} · ${formatCodecTag(telemetry.codec)} · ${telemetry.sampleRate / 1000} kHz${
                       latency4s ? ` · ${latency4s.avg} ms` : telemetry.latencyMs !== null ? ` · ${telemetry.latencyMs} ms` : ''
                     }`
-                  : `${activeTransportTag} · 48 kHz`}
+                  : `${activeTransportTag} · ${formatCodecTag(refCodec)} · 48 kHz`}
               </span>
               <button
                 className="ctrl-btn"
@@ -611,20 +703,20 @@ export function App() {
                 </div>
 
                 <div className="ops-chain">
-                  <span>AEP1 48k</span>
+                  <span>contrib-new</span>
                   <span className="arrow">→</span>
                   <span>Needletail ({meshEdges.length})</span>
                   <span className="arrow">→</span>
-                  <span>{telemetry ? telemetry.edgeNode : nearestEdge?.id ?? 'auto'}</span>
+                  <span>{telemetry ? telemetry.edgeNode : activeEdgeDisplay?.id ?? 'auto'}</span>
                   <span className="arrow">→</span>
                   <span>{(telemetry?.transport ?? transport).toUpperCase()}</span>
                   <span className="arrow">→</span>
-                  <span>{telemetry ? telemetry.codec.toUpperCase() : 'idle'}</span>
+                  <span>{telemetry ? formatCodecTag(telemetry.codec) : formatCodecTag(refCodec)}</span>
                 </div>
 
                 <div style={{ marginTop: 16 }}>
                   <div style={{ fontSize: 11, color: 'var(--text-3)', marginBottom: 8 }}>
-                    Global Edges ({selectedEdges.length === 0 ? 'auto nearest' : `${selectedEdges.length} pinned`})
+                    Global Edges ({selectedEdges.length === 0 ? 'auto nearest' : `${activeEdgeDisplay?.region ?? ''} pinned`})
                   </div>
                   <div className="edge-table">
                     {meshEdges.map((e, idx) => (
@@ -647,13 +739,7 @@ export function App() {
             <section className="ops-panel">
               <div className="ops-panel-head">
                 <h2>Source &amp; Transport</h2>
-                <span className="edge-whisper">
-                  {playMode === 'reference'
-                    ? 'local reference'
-                    : playMode === 'live'
-                      ? `live · ${state}`
-                      : state}
-                </span>
+                <span className="edge-whisper">live mesh · {state}</span>
               </div>
               <div className="ops-panel-body">
                 <div className="ops-tabs">
@@ -668,10 +754,25 @@ export function App() {
                   ))}
                 </div>
 
+                <div className="ops-tabs">
+                  <button
+                    className={`ops-tab ${refCodec === 'opus-custom' ? 'active' : ''}`}
+                    onClick={() => handleSelectRefCodec('opus-custom')}
+                  >
+                    Opus 1 ms (3001)
+                  </button>
+                  <button
+                    className={`ops-tab ${refCodec === 'flac' ? 'active' : ''}`}
+                    onClick={() => handleSelectRefCodec('flac')}
+                  >
+                    FLAC 24-bit (2001)
+                  </button>
+                </div>
+
                 <div className="ops-field">
                   <label>Programme ULID / Stream ID</label>
                   <input
-                    placeholder="01J9WAVEYLIVE0000000000001"
+                    placeholder="3001 (Opus 1ms), 2001 (FLAC), or ULID"
                     value={programmeId}
                     onChange={(e) => handleProgrammeChange(e.target.value)}
                   />
@@ -680,7 +781,7 @@ export function App() {
                   <label>Edge Ticket (NTL1)</label>
                   <input
                     type="password"
-                    placeholder="NTL1..."
+                    placeholder="Auto-minted for live reference streams"
                     value={ticket}
                     onChange={(e) => setTicket(e.target.value)}
                   />
@@ -697,7 +798,7 @@ export function App() {
                 <div className="ops-field">
                   <label>Direct WHEP / LL-HLS URL</label>
                   <input
-                    placeholder="https://edge.wavey.io/rtc/2001?t=..."
+                    placeholder="https://gb-lon-1.edge.wavey.io:19444/rtc/3001?t=..."
                     value={directUrl}
                     onChange={(e) => setDirectUrl(e.target.value)}
                   />
@@ -714,20 +815,10 @@ export function App() {
                 <div className="ops-btn-row">
                   <button
                     className="btn-pink"
-                    onClick={() => {
-                      void handleConnectLive();
-                    }}
+                    onClick={() => void handleConnectLive()}
                   >
-                    {directUrl.trim() || token.trim() || programmeId.trim() ? 'Connect Live' : 'Play Reference'}
+                    {isActive ? 'Reconnect' : 'Connect'}
                   </button>
-                  {playMode !== 'reference' && (
-                    <button
-                      className="btn-ghost"
-                      onClick={() => void handleStartReferenceAudio()}
-                    >
-                      Reference Audio (AEP1 48 kHz)
-                    </button>
-                  )}
                   {isActive && (
                     <>
                       <button className="btn-ghost" onClick={handleStop}>
@@ -755,6 +846,11 @@ function formatTransportTag(t: string): string {
   if (t === 'webrtc-udp') return 'WEBRTC';
   if (t === 'll-hls') return 'LL-HLS';
   return 'AUTO';
+}
+
+function formatCodecTag(c: string): string {
+  if (c === 'opus-custom') return 'OPUS 1ms';
+  return c.toUpperCase();
 }
 
 function PlayIcon({ size = 20 }: { size?: number }) {
@@ -807,7 +903,6 @@ function drawIdleScope(canvas: HTMLCanvasElement | null): void {
   const h = canvas.height;
   ctx.clearRect(0, 0, w, h);
 
-  // Whisper-quiet horizon hairline across the widescreen canvas
   const grad = ctx.createLinearGradient(0, 0, w, 0);
   grad.addColorStop(0, 'rgba(255, 37, 130, 0)');
   grad.addColorStop(0.25, 'rgba(255, 37, 130, 0.14)');
@@ -831,7 +926,6 @@ function drawMinimalScope(canvas: HTMLCanvasElement | null, m: AudioMeterFrame, 
   const midY = h * 0.5;
   ctx.clearRect(0, 0, w, h);
 
-  // Subtle ambient pink aura breathing with audio energy
   const energy = Math.max(0, Math.min(1, (m.lufs + 48) / 36));
   const aura = ctx.createRadialGradient(w * 0.5, midY, 10, w * 0.5, midY, w * 0.42);
   aura.addColorStop(0, `rgba(255, 37, 130, ${(0.04 + energy * 0.11).toFixed(3)})`);
@@ -840,7 +934,6 @@ function drawMinimalScope(canvas: HTMLCanvasElement | null, m: AudioMeterFrame, 
   ctx.fillStyle = aura;
   ctx.fillRect(0, 0, w, h);
 
-  // Three sleek layered silk-wave threads driven by the 32 harmonic bands
   const bands = m.bands;
   const n = Math.max(1, bands.length);
   const layers = [
@@ -855,7 +948,7 @@ function drawMinimalScope(canvas: HTMLCanvasElement | null, m: AudioMeterFrame, 
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
       const x = t * w;
-      const env = Math.sin(t * Math.PI); // Smooth cinema edge taper to zero
+      const env = Math.sin(t * Math.PI);
       const bandPos = t * (n - 1);
       const idx = Math.floor(bandPos);
       const frac = bandPos - idx;

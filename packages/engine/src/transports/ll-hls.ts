@@ -10,6 +10,7 @@
 import { AudioSampleFormat } from '../aep1';
 import { AbrController, type AbrConfig } from '../abr';
 import { demuxFmp4Fragments, parseInitSegment, type ParsedInitSegment } from '../fmp4';
+import { isFrameHeaderV2, isRawFlacFrame, parseFrameHeaderV2Stream, splitRawFlacFrames } from '../soundkit-v2';
 import type { CodecKind } from '../types';
 import type { EncodedVideoUnit } from '../video/video-player';
 import { parseAlternatesHeader, type EncodedAudioUnit, type MediaTransport, type TransportSink } from './transport';
@@ -160,12 +161,12 @@ export function buildBlockingReloadUrl(baseUrl: string, msn: number, part: numbe
 }
 
 /** Builds a Needletail `/tail?after=N&parts=K` URL preserving any `?t=` NTL1 ticket. */
-export function buildNeedletailTailUrl(playlistUrl: string, after: number, parts: number): string {
+export function buildNeedletailTailUrl(playlistUrl: string, after: number | null, parts: number): string {
   const base = new URL(playlistUrl);
   const ticket = base.searchParams.get('t');
   const u = new URL('tail', base);
   u.search = '';
-  u.searchParams.set('after', String(after));
+  if (after !== null) u.searchParams.set('after', String(after));
   u.searchParams.set('parts', String(Math.max(1, Math.min(200, Math.floor(parts)))));
   if (ticket) u.searchParams.set('t', ticket);
   return u.toString();
@@ -182,9 +183,20 @@ export function resolvePartUrl(playlistUrl: string, partUri: string): string {
   return resolved.toString();
 }
 
-/** Extracts audio & video units from fMP4 (moof+mdat), SoundKit SKT2, or raw audio bytes. */
+/** Extracts audio & video units from FrameHeaderV2 (Opus 1ms/FLAC), raw FLAC, SoundKit SKT2, or raw audio bytes. */
 export function extractAudioFrames(bytes: Uint8Array, codec: CodecKind, sampleRate: number, channels: 1 | 2, frameUs: number): EncodedAudioUnit[] {
   if (bytes.byteLength === 0) return [];
+
+  if (isFrameHeaderV2(bytes, 0)) {
+    const parsed = parseFrameHeaderV2Stream(bytes);
+    if (parsed.length > 0) return parsed;
+  }
+
+  if (codec === 'flac' && isRawFlacFrame(bytes, 0)) {
+    const frameSamples = Math.max(32, Math.round((frameUs * sampleRate) / 1_000_000));
+    const split = splitRawFlacFrames(bytes, { sampleRate, channels, frameSamples });
+    if (split.length > 0) return split;
+  }
 
   if (bytes.byteLength >= 16 && bytes[0] === 0x53 && bytes[1] === 0x4b && bytes[2] === 0x54 && bytes[3] === 0x32) {
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -272,26 +284,32 @@ export class CustomLlHlsLane implements MediaTransport {
       await this.ensureInitSegment(playlist.mapUri);
     }
 
-    // Start at the latest independent (keyframe) part near the live edge for instant join!
     const parts = playlist.parts;
-    let startIdx = Math.max(0, parts.length - 2);
-    for (let i = parts.length - 1; i >= Math.max(0, parts.length - 8); i--) {
-      if (parts[i]!.independent) {
-        startIdx = i;
-        break;
-      }
-    }
-    const initialBatch = parts.slice(startIdx);
-    if (initialBatch.length > 0) {
-      this.cursor = { msn: initialBatch[0]!.msn, part: initialBatch[0]!.part };
-      await this.fetchAndEmitParts(initialBatch, playlist.partTargetS);
-    }
+    const useTail =
+      this.cfg.mode === 'tail' ||
+      (this.cfg.mode !== 'parts' && playlist.partTargetS <= 0.005 && !playlist.mapUri);
 
-    if (this.cfg.mode === 'tail') {
-      const last = parts[parts.length - 1];
-      this.tailSeq = last ? last.msn * 1000 + last.part : 0;
-      void this.tailLoop();
+    if (useTail) {
+      // Extract real part sequence number from the latest part URI (e.g. part97240.bin -> 97240)
+      // or let the first /tail request snap cleanly to the live edge.
+      const lastPart = parts[parts.length - 1];
+      const seqMatch = lastPart?.uri.match(/part(\d+)\./);
+      this.tailSeq = seqMatch ? Number(seqMatch[1]) : null;
+      void this.tailLoop(playlist.partTargetS);
     } else {
+      // Start at the latest independent (keyframe) part near the live edge for instant join!
+      let startIdx = Math.max(0, parts.length - 2);
+      for (let i = parts.length - 1; i >= Math.max(0, parts.length - 8); i--) {
+        if (parts[i]!.independent) {
+          startIdx = i;
+          break;
+        }
+      }
+      const initialBatch = parts.slice(startIdx);
+      if (initialBatch.length > 0) {
+        this.cursor = { msn: initialBatch[0]!.msn, part: initialBatch[0]!.part };
+        await this.fetchAndEmitParts(initialBatch, playlist.partTargetS);
+      }
       void this.partsLoop();
     }
   }
@@ -391,14 +409,19 @@ export class CustomLlHlsLane implements MediaTransport {
     }
   }
 
-  private async tailLoop(): Promise<void> {
-    let after = this.tailSeq ?? 0;
-    const partsPerBatch = this.cfg.tailParts ?? 1;
+  private async tailLoop(partTargetS = 0.001): Promise<void> {
+    let after: number | null = this.tailSeq;
+    const partsPerBatch = this.cfg.tailParts ?? (partTargetS <= 0.005 ? 20 : 1);
     let retries = 0;
     const maxRetries = this.cfg.maxRetries ?? 4;
 
     while (!this.stopped) {
       try {
+        if (this.resyncPending) {
+          this.resyncPending = false;
+          after = null;
+        }
+        const tReq = Date.now();
         const url = buildNeedletailTailUrl(this.mediaPlaylistUrl, after, partsPerBatch);
         const res = await this.fetchFn(url, { signal: this.abort.signal });
         if (res.status === 410 || res.status === 429) {
@@ -408,14 +431,27 @@ export class CustomLlHlsLane implements MediaTransport {
         if (!res.ok) throw new Error(`/tail HTTP ${res.status}`);
         retries = 0;
 
-        const seqEnd = Number(res.headers.get('x-sequence-end') ?? res.headers.get('x-sequence') ?? after + partsPerBatch);
-        const seqStart = Number(res.headers.get('x-sequence-start') ?? after + 1);
-        if (seqStart > after + 1) {
-          this.cfg.sink.onLoss(seqStart - after - 1);
+        const seqEndHeader = res.headers.get('x-sequence-end') ?? res.headers.get('x-sequence');
+        const seqEnd = seqEndHeader !== null ? Number(seqEndHeader) : after !== null ? after + partsPerBatch : null;
+        const seqStartHeader = res.headers.get('x-sequence-start');
+        if (after !== null && seqStartHeader !== null) {
+          const seqStart = Number(seqStartHeader);
+          if (seqStart > after + 1) {
+            this.cfg.sink.onLoss(seqStart - after - 1);
+          }
         }
+        const availUs = res.headers.get('x-needletail-cache-available-unix-us');
+        const batchMs = Math.round(partsPerBatch * partTargetS * 1000);
+        const publishedMs =
+          availUs !== null && Number.isFinite(Number(availUs))
+            ? Number(availUs) / 1000
+            : tReq - batchMs;
+
         const bytes = new Uint8Array(await res.arrayBuffer());
-        this.emitMediaBytes(bytes, 0, undefined);
-        after = Number.isFinite(seqEnd) ? seqEnd : after + partsPerBatch;
+        this.emitMediaBytes(bytes, 0, publishedMs);
+        if (seqEnd !== null && Number.isFinite(seqEnd)) {
+          after = seqEnd;
+        }
       } catch (err) {
         if (this.stopped || this.abort.signal.aborted) return;
         retries += 1;
@@ -446,10 +482,20 @@ export class CustomLlHlsLane implements MediaTransport {
   }
 
   private async fetchPlaylist(url: string): Promise<ParsedMediaPlaylist> {
-    const res = await this.fetchFn(url, { signal: this.abort.signal });
-    if (res.status === 410 || res.status === 429) this.handleEdgeControlStatus(res);
-    if (!res.ok) throw new Error(`Playlist HTTP ${res.status}`);
-    return parseMediaPlaylist(await res.text());
+    let lastStatus = 0;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const res = await this.fetchFn(url, { signal: this.abort.signal });
+      if (res.status === 410 || res.status === 429) this.handleEdgeControlStatus(res);
+      if (res.ok) return parseMediaPlaylist(await res.text());
+      lastStatus = res.status;
+      // Cold edge demand subscription takes ~20-120 ms on first request
+      if ((res.status === 404 || res.status === 503) && attempt < 4) {
+        await sleepMs(150, this.abort.signal);
+        continue;
+      }
+      throw new Error(`Playlist HTTP ${res.status}`);
+    }
+    throw new Error(`Playlist HTTP ${lastStatus}`);
   }
 
   private async fetchAndEmitParts(parts: HlsPart[], partTargetS: number): Promise<void> {
