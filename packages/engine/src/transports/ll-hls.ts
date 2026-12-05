@@ -1,10 +1,26 @@
-// Custom Ultra-Low-Latency Needletail LL-HLS Player (zero hls.js, zero MSE buffer floor).
-// Speaks RFC 8216bis blocking playlist reloads (_HLS_msn / _HLS_part), Needletail /tail batches,
-// preserves NTL1 ?t= tickets across relative part URLs, and demuxes Opus / FLAC / PCM directly into AudioWorklet.
+// Custom Ultra-Low-Latency Needletail LL-HLS Video + Audio Player (zero hls.js, zero MSE).
+// Features:
+//   - Multivariant Master Playlist (#EXT-X-STREAM-INF) parsing & variant selection
+//   - #EXT-X-MAP init segment fetching & ISO-BMFF fMP4 multi-track demuxing (Video + Audio)
+//   - RFC 8216bis blocking playlist reloads (?_HLS_msn=X&_HLS_part=Y) + #EXT-X-PRELOAD-HINT prefetching
+//   - Needletail /tail?after=N&parts=K multi-part batching (x-sequence-start/x-sequence-end/x-sequence)
+//   - Preserves NTL1 ?t= tickets across variant, MAP, part, and /tail URLs
+//   - Instant live-edge resync() & HTTP 410/429 drain failover with X-Needletail-Alternate-Edges
 
 import { AudioSampleFormat } from '../aep1';
+import { demuxFmp4Fragments, parseInitSegment, type ParsedInitSegment } from '../fmp4';
 import type { CodecKind } from '../types';
+import type { EncodedVideoUnit } from '../video/video-player';
 import { parseAlternatesHeader, type EncodedAudioUnit, type MediaTransport, type TransportSink } from './transport';
+
+export interface HlsVariant {
+  bandwidth: number;
+  width?: number;
+  height?: number;
+  frameRate?: number;
+  codecs?: string;
+  uri: string;
+}
 
 export interface HlsPart {
   msn: number;
@@ -22,9 +38,12 @@ export interface HlsPreloadHint {
 }
 
 export interface ParsedMediaPlaylist {
+  isMaster: boolean;
+  variants: HlsVariant[];
   mediaSequence: number;
   partTargetS: number;
   canBlockReload: boolean;
+  mapUri?: string;
   parts: HlsPart[];
   preloadHint?: HlsPreloadHint;
 }
@@ -47,13 +66,29 @@ export function parseMediaPlaylist(text: string): ParsedMediaPlaylist {
   let currentPart = 0;
   let currentPdtMs: number | undefined;
   let nextGap = false;
+  let mapUri: string | undefined;
   const parts: HlsPart[] = [];
+  const variants: HlsVariant[] = [];
+  let pendingVariant: Omit<HlsVariant, 'uri'> | null = null;
   let preloadHint: HlsPreloadHint | undefined;
 
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
-    if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+
+    if (line.startsWith('#EXT-X-STREAM-INF:')) {
+      const attrs = parseAttrList(line.slice(18));
+      const res = attrs['RESOLUTION']?.split('x');
+      pendingVariant = {
+        bandwidth: Number.parseInt(attrs['BANDWIDTH'] ?? '0', 10) || 0,
+        ...(res && res.length === 2 ? { width: Number(res[0]), height: Number(res[1]) } : {}),
+        ...(attrs['FRAME-RATE'] ? { frameRate: Number.parseFloat(attrs['FRAME-RATE']) } : {}),
+        ...(attrs['CODECS'] ? { codecs: attrs['CODECS'] } : {}),
+      };
+    } else if (line.startsWith('#EXT-X-MAP:')) {
+      const attrs = parseAttrList(line.slice(11));
+      if (attrs['URI']) mapUri = attrs['URI'];
+    } else if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
       mediaSequence = Number.parseInt(line.slice(22), 10) || 0;
       currentMsn = mediaSequence;
       currentPart = 0;
@@ -92,23 +127,30 @@ export function parseMediaPlaylist(text: string): ParsedMediaPlaylist {
         preloadHint = { type: attrs['TYPE'], uri: attrs['URI'] };
       }
     } else if (!line.startsWith('#')) {
-      // Full segment URI closes the current MSN and advances to the next MSN.
-      currentMsn += 1;
-      currentPart = 0;
-      nextGap = false;
+      if (pendingVariant) {
+        variants.push({ ...pendingVariant, uri: line });
+        pendingVariant = null;
+      } else {
+        currentMsn += 1;
+        currentPart = 0;
+        nextGap = false;
+      }
     }
   }
 
   return {
+    isMaster: variants.length > 0,
+    variants,
     mediaSequence,
     partTargetS,
     canBlockReload,
+    ...(mapUri ? { mapUri } : {}),
     parts,
     ...(preloadHint ? { preloadHint } : {}),
   };
 }
 
-/** Builds an RFC 8216bis blocking reload URL while preserving any `?t=` NTL1 ticket query parameter. */
+/** Builds an RFC 8216bis blocking reload URL while preserving any `?t=` NTL1 ticket. */
 export function buildBlockingReloadUrl(baseUrl: string, msn: number, part: number): string {
   const u = new URL(baseUrl);
   u.searchParams.set('_HLS_msn', String(msn));
@@ -116,7 +158,19 @@ export function buildBlockingReloadUrl(baseUrl: string, msn: number, part: numbe
   return u.toString();
 }
 
-/** Resolves a part URI relative to the playlist URL, forwarding the playlist's `?t=` ticket if absent. */
+/** Builds a Needletail `/tail?after=N&parts=K` URL preserving any `?t=` NTL1 ticket. */
+export function buildNeedletailTailUrl(playlistUrl: string, after: number, parts: number): string {
+  const base = new URL(playlistUrl);
+  const ticket = base.searchParams.get('t');
+  const u = new URL('tail', base);
+  u.search = '';
+  u.searchParams.set('after', String(after));
+  u.searchParams.set('parts', String(Math.max(1, Math.min(200, Math.floor(parts)))));
+  if (ticket) u.searchParams.set('t', ticket);
+  return u.toString();
+}
+
+/** Resolves a relative URI against the playlist URL, forwarding `?t=` if absent. */
 export function resolvePartUrl(playlistUrl: string, partUri: string): string {
   const base = new URL(playlistUrl);
   const resolved = new URL(partUri, base);
@@ -127,11 +181,10 @@ export function resolvePartUrl(playlistUrl: string, partUri: string): string {
   return resolved.toString();
 }
 
-/** Extracts raw audio frames from fMP4 mdat, SoundKit SKT2 framing, or raw payload bytes. */
+/** Extracts audio & video units from fMP4 (moof+mdat), SoundKit SKT2, or raw audio bytes. */
 export function extractAudioFrames(bytes: Uint8Array, codec: CodecKind, sampleRate: number, channels: 1 | 2, frameUs: number): EncodedAudioUnit[] {
   if (bytes.byteLength === 0) return [];
 
-  // Check for SoundKit v2 framing ("SKT2" magic)
   if (bytes.byteLength >= 16 && bytes[0] === 0x53 && bytes[1] === 0x4b && bytes[2] === 0x54 && bytes[3] === 0x32) {
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const out: EncodedAudioUnit[] = [];
@@ -139,10 +192,9 @@ export function extractAudioFrames(bytes: Uint8Array, codec: CodecKind, sampleRa
     while (off + 12 <= bytes.byteLength && bytes[off] === 0x53 && bytes[off + 1] === 0x4b && bytes[off + 2] === 0x54 && bytes[off + 3] === 0x32) {
       const payloadLen = dv.getUint32(off + 8, true);
       if (off + 12 + payloadLen > bytes.byteLength) break;
-      const frame = bytes.subarray(off + 12, off + 12 + payloadLen);
       out.push({
         codec,
-        data: frame,
+        data: bytes.subarray(off + 12, off + 12 + payloadLen),
         sampleRate,
         channels,
         frames: Math.max(1, Math.round((frameUs * sampleRate) / 1_000_000)),
@@ -153,33 +205,8 @@ export function extractAudioFrames(bytes: Uint8Array, codec: CodecKind, sampleRa
     if (out.length > 0) return out;
   }
 
-  // Check for fMP4 moof/mdat pair
-  const mdatPayload = findBoxPayload(bytes, 'mdat');
-  const payload = mdatPayload ?? bytes;
   const frames = Math.max(1, Math.round((frameUs * sampleRate) / 1_000_000));
-  return [
-    {
-      codec,
-      data: payload,
-      sampleRate,
-      channels,
-      frames,
-      pcmFormat: AudioSampleFormat.S24Le,
-    },
-  ];
-}
-
-function findBoxPayload(bytes: Uint8Array, fourcc: string): Uint8Array | null {
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let off = 0;
-  while (off + 8 <= bytes.byteLength) {
-    const size = dv.getUint32(off, false);
-    if (size < 8 || off + size > bytes.byteLength) return null;
-    const type = String.fromCharCode(bytes[off + 4]!, bytes[off + 5]!, bytes[off + 6]!, bytes[off + 7]!);
-    if (type === fourcc) return bytes.subarray(off + 8, off + size);
-    off += size;
-  }
-  return null;
+  return [{ codec, data: bytes, sampleRate, channels, frames, pcmFormat: AudioSampleFormat.S24Le }];
 }
 
 export interface CustomLlHlsConfig {
@@ -188,9 +215,12 @@ export interface CustomLlHlsConfig {
   sampleRate: number;
   channels: 1 | 2;
   frameUs: number;
+  /** 'parts' = RFC 8216bis LL-HLS blocking reload; 'tail' = Needletail /tail batching; 'auto' = try parts (or /tail if enabled). */
+  mode?: 'auto' | 'parts' | 'tail';
+  /** Number of parts per Needletail /tail batch (default 1 for minimum latency). */
+  tailParts?: number;
   sink: TransportSink;
   fetchImpl?: typeof fetch;
-  /** Maximum consecutive errors before failing the lane (default 4). */
   maxRetries?: number;
   now?: () => number;
 }
@@ -201,29 +231,62 @@ export class CustomLlHlsLane implements MediaTransport {
   private readonly cfg: CustomLlHlsConfig;
   private readonly fetchFn: typeof fetch;
   private readonly now: () => number;
+  private mediaPlaylistUrl: string;
   private abort = new AbortController();
   private stopped = false;
   private cursor: { msn: number; part: number } | null = null;
+  private tailSeq: number | null = null;
+  private initSegment: ParsedInitSegment | undefined;
+  private loadedMapUrl = '';
   private resyncPending = false;
   private lastArrival: number | undefined;
   private ptsCounter = 0;
 
   constructor(cfg: CustomLlHlsConfig) {
     this.cfg = cfg;
+    this.mediaPlaylistUrl = cfg.url;
     this.fetchFn = cfg.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.now = cfg.now ?? (() => performance.now());
   }
 
   async start(): Promise<void> {
-    const initial = await this.fetchPlaylist(this.cfg.url);
+    let playlist = await this.fetchPlaylist(this.mediaPlaylistUrl);
     if (this.stopped) return;
-    const tail = initial.parts.slice(-2);
-    if (tail.length > 0) {
-      const first = tail[0]!;
-      this.cursor = { msn: first.msn, part: first.part };
-      await this.fetchAndEmitParts(tail, initial.parts.length);
+
+    // Resolve Multivariant / Master Playlist automatically (pick highest-bandwidth variant by default)
+    if (playlist.isMaster && playlist.variants.length > 0) {
+      const sorted = playlist.variants.slice().sort((a, b) => b.bandwidth - a.bandwidth);
+      this.mediaPlaylistUrl = resolvePartUrl(this.mediaPlaylistUrl, sorted[0]!.uri);
+      playlist = await this.fetchPlaylist(this.mediaPlaylistUrl);
+      if (this.stopped) return;
     }
-    void this.loop();
+
+    if (playlist.mapUri) {
+      await this.ensureInitSegment(playlist.mapUri);
+    }
+
+    // Start at the latest independent (keyframe) part near the live edge for instant join!
+    const parts = playlist.parts;
+    let startIdx = Math.max(0, parts.length - 2);
+    for (let i = parts.length - 1; i >= Math.max(0, parts.length - 8); i--) {
+      if (parts[i]!.independent) {
+        startIdx = i;
+        break;
+      }
+    }
+    const initialBatch = parts.slice(startIdx);
+    if (initialBatch.length > 0) {
+      this.cursor = { msn: initialBatch[0]!.msn, part: initialBatch[0]!.part };
+      await this.fetchAndEmitParts(initialBatch, playlist.partTargetS);
+    }
+
+    if (this.cfg.mode === 'tail') {
+      const last = parts[parts.length - 1];
+      this.tailSeq = last ? last.msn * 1000 + last.part : 0;
+      void this.tailLoop();
+    } else {
+      void this.partsLoop();
+    }
   }
 
   resync(): void {
@@ -236,7 +299,17 @@ export class CustomLlHlsLane implements MediaTransport {
     this.abort.abort();
   }
 
-  private async loop(): Promise<void> {
+  private async ensureInitSegment(mapUri: string): Promise<void> {
+    const resolved = resolvePartUrl(this.mediaPlaylistUrl, mapUri);
+    if (resolved === this.loadedMapUrl && this.initSegment) return;
+    const res = await this.fetchFn(resolved, { signal: this.abort.signal });
+    if (!res.ok) throw new Error(`Init MAP segment HTTP ${res.status}`);
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    this.initSegment = parseInitSegment(bytes);
+    this.loadedMapUrl = resolved;
+  }
+
+  private async partsLoop(): Promise<void> {
     let retries = 0;
     const maxRetries = this.cfg.maxRetries ?? 4;
 
@@ -244,16 +317,28 @@ export class CustomLlHlsLane implements MediaTransport {
       try {
         const nextUrl =
           this.cursor && !this.resyncPending
-            ? buildBlockingReloadUrl(this.cfg.url, this.cursor.msn, this.cursor.part)
-            : this.cfg.url;
+            ? buildBlockingReloadUrl(this.mediaPlaylistUrl, this.cursor.msn, this.cursor.part)
+            : this.mediaPlaylistUrl;
         const playlist = await this.fetchPlaylist(nextUrl);
         retries = 0;
         if (this.stopped) return;
 
+        if (playlist.mapUri) {
+          await this.ensureInitSegment(playlist.mapUri);
+        }
+
         if (this.resyncPending && playlist.parts.length > 0) {
-          const latest = playlist.parts[playlist.parts.length - 1]!;
+          // Jump to the newest independent part (or newest part) at the live edge
+          let targetIdx = playlist.parts.length - 1;
+          for (let i = playlist.parts.length - 1; i >= Math.max(0, playlist.parts.length - 6); i--) {
+            if (playlist.parts[i]!.independent) {
+              targetIdx = i;
+              break;
+            }
+          }
+          const latest = playlist.parts[targetIdx]!;
           const skippedParts = this.cursor
-            ? playlist.parts.filter((p) => p.msn > this.cursor!.msn || (p.msn === this.cursor!.msn && p.part >= this.cursor!.part)).length - 1
+            ? Math.max(0, playlist.parts.filter((p) => p.msn > this.cursor!.msn || (p.msn === this.cursor!.msn && p.part >= this.cursor!.part)).length - (playlist.parts.length - targetIdx))
             : 0;
           this.resyncPending = false;
           this.cursor = { msn: latest.msn, part: latest.part };
@@ -267,10 +352,21 @@ export class CustomLlHlsLane implements MediaTransport {
           : playlist.parts.slice(-2);
 
         if (fresh.length === 0) {
-          await sleepMs(Math.max(10, Math.round(playlist.partTargetS * 500)), this.abort.signal);
+          // If server advertised a PRELOAD-HINT PART, fetch it immediately (true LL-HLS zero-wait!)
+          if (playlist.preloadHint?.type === 'PART') {
+            const hintUrl = resolvePartUrl(this.mediaPlaylistUrl, playlist.preloadHint.uri);
+            const res = await this.fetchFn(hintUrl, { signal: this.abort.signal });
+            if (res.ok) {
+              const bytes = new Uint8Array(await res.arrayBuffer());
+              this.emitMediaBytes(bytes, 0, undefined);
+              if (this.cursor) this.cursor = { msn: this.cursor.msn, part: this.cursor.part + 1 };
+              continue;
+            }
+          }
+          await sleepMs(Math.max(8, Math.round(playlist.partTargetS * 350)), this.abort.signal);
           continue;
         }
-        await this.fetchAndEmitParts(fresh, playlist.parts.length);
+        await this.fetchAndEmitParts(fresh, playlist.partTargetS);
       } catch (err) {
         if (this.stopped || this.abort.signal.aborted) return;
         retries += 1;
@@ -283,28 +379,73 @@ export class CustomLlHlsLane implements MediaTransport {
           });
           return;
         }
-        await sleepMs(Math.min(500, 60 * retries), this.abort.signal).catch(() => undefined);
+        await sleepMs(Math.min(400, 50 * retries), this.abort.signal).catch(() => undefined);
       }
+    }
+  }
+
+  private async tailLoop(): Promise<void> {
+    let after = this.tailSeq ?? 0;
+    const partsPerBatch = this.cfg.tailParts ?? 1;
+    let retries = 0;
+    const maxRetries = this.cfg.maxRetries ?? 4;
+
+    while (!this.stopped) {
+      try {
+        const url = buildNeedletailTailUrl(this.mediaPlaylistUrl, after, partsPerBatch);
+        const res = await this.fetchFn(url, { signal: this.abort.signal });
+        if (res.status === 410 || res.status === 429) {
+          this.handleEdgeControlStatus(res);
+          return;
+        }
+        if (!res.ok) throw new Error(`/tail HTTP ${res.status}`);
+        retries = 0;
+
+        const seqEnd = Number(res.headers.get('x-sequence-end') ?? res.headers.get('x-sequence') ?? after + partsPerBatch);
+        const seqStart = Number(res.headers.get('x-sequence-start') ?? after + 1);
+        if (seqStart > after + 1) {
+          this.cfg.sink.onLoss(seqStart - after - 1);
+        }
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        this.emitMediaBytes(bytes, 0, undefined);
+        after = Number.isFinite(seqEnd) ? seqEnd : after + partsPerBatch;
+      } catch (err) {
+        if (this.stopped || this.abort.signal.aborted) return;
+        retries += 1;
+        if (retries > maxRetries) {
+          this.stop();
+          this.cfg.sink.onFailure({
+            kind: 'network',
+            message: `Needletail /tail failed: ${err instanceof Error ? err.message : String(err)}`,
+            recoverable: false,
+          });
+          return;
+        }
+        await sleepMs(Math.min(400, 50 * retries), this.abort.signal).catch(() => undefined);
+      }
+    }
+  }
+
+  private handleEdgeControlStatus(res: Response): void {
+    const alternates = parseAlternatesHeader(res.headers);
+    if (res.status === 410) {
+      this.cfg.sink.onFailure({ kind: 'drain', message: 'Edge draining (HTTP 410)', status: 410, alternates, recoverable: false });
+      throw new Error('Edge draining');
+    }
+    if (res.status === 429) {
+      this.cfg.sink.onFailure({ kind: 'overload', message: 'Edge overloaded (HTTP 429)', status: 429, alternates, recoverable: false });
+      throw new Error('Edge overloaded');
     }
   }
 
   private async fetchPlaylist(url: string): Promise<ParsedMediaPlaylist> {
     const res = await this.fetchFn(url, { signal: this.abort.signal });
-    if (res.status === 410) {
-      const alternates = parseAlternatesHeader(res.headers);
-      this.cfg.sink.onFailure({ kind: 'drain', message: 'Edge draining (HTTP 410)', status: 410, alternates, recoverable: false });
-      throw new Error('Edge draining');
-    }
-    if (res.status === 429) {
-      const alternates = parseAlternatesHeader(res.headers);
-      this.cfg.sink.onFailure({ kind: 'overload', message: 'Edge overloaded (HTTP 429)', status: 429, alternates, recoverable: false });
-      throw new Error('Edge overloaded');
-    }
+    if (res.status === 410 || res.status === 429) this.handleEdgeControlStatus(res);
     if (!res.ok) throw new Error(`Playlist HTTP ${res.status}`);
     return parseMediaPlaylist(await res.text());
   }
 
-  private async fetchAndEmitParts(parts: HlsPart[], totalPlaylistParts: number): Promise<void> {
+  private async fetchAndEmitParts(parts: HlsPart[], partTargetS: number): Promise<void> {
     for (let i = 0; i < parts.length; i++) {
       if (this.stopped) return;
       const p = parts[i]!;
@@ -313,29 +454,92 @@ export class CustomLlHlsLane implements MediaTransport {
         this.cfg.sink.onLoss(1);
         continue;
       }
-      const partUrl = resolvePartUrl(this.cfg.url, p.uri);
+      const partUrl = resolvePartUrl(this.mediaPlaylistUrl, p.uri);
       const res = await this.fetchFn(partUrl, { signal: this.abort.signal });
+      if (res.status === 410 || res.status === 429) this.handleEdgeControlStatus(res);
       if (!res.ok) {
         this.cfg.sink.onLoss(1);
         continue;
       }
       const buf = new Uint8Array(await res.arrayBuffer());
-      const units = extractAudioFrames(buf, this.cfg.codec, this.cfg.sampleRate, this.cfg.channels, this.cfg.frameUs).map((u) => {
-        const pts = this.ptsCounter;
-        this.ptsCounter += u.frames;
-        return {
-          ...u,
-          ptsSamples: pts,
-          ...(p.publishedMs !== undefined ? { publishedMs: p.publishedMs } : {}),
-        };
-      });
-      const t = this.now();
-      if (this.lastArrival !== undefined) this.cfg.sink.onArrivalGap(t - this.lastArrival);
-      this.lastArrival = t;
-      const behindParts = Math.max(0, parts.length - 1 - i);
-      const behindMs = Math.round(behindParts * p.durationS * 1000);
-      void totalPlaylistParts;
-      this.cfg.sink.onUnits(units, { bytes: buf.byteLength, behindMs });
+      const behindMs = Math.round(Math.max(0, parts.length - 1 - i) * (p.durationS || partTargetS) * 1000);
+      this.emitMediaBytes(buf, behindMs, p.publishedMs);
+    }
+  }
+
+  private emitMediaBytes(bytes: Uint8Array, behindMs: number, publishedMs: number | undefined): void {
+    const t = this.now();
+    if (this.lastArrival !== undefined) this.cfg.sink.onArrivalGap(t - this.lastArrival);
+    this.lastArrival = t;
+
+    // If we have an fMP4 init segment (or moof magic), demux multi-track Video + Audio cleanly!
+    const looksLikeFmp4 =
+      bytes.byteLength >= 8 &&
+      ((bytes[4] === 0x6d && bytes[5] === 0x6f && bytes[6] === 0x6f && bytes[7] === 0x66) ||
+        (bytes[4] === 0x73 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70));
+
+    if (looksLikeFmp4 && this.initSegment) {
+      const samples = demuxFmp4Fragments(bytes, this.initSegment);
+      const videoUnits: EncodedVideoUnit[] = [];
+      const audioUnits: EncodedAudioUnit[] = [];
+
+      const vTrack = this.initSegment.video;
+      const aTrack = this.initSegment.audio;
+
+      for (const s of samples) {
+        if (vTrack && s.trackId === vTrack.trackId) {
+          const ptsUs = Math.round((s.pts * 1_000_000) / vTrack.timescale);
+          const durationUs = Math.round((s.duration * 1_000_000) / vTrack.timescale);
+          videoUnits.push({
+            codec: vTrack.codec,
+            isKeyframe: s.isKeyframe,
+            ptsUs,
+            durationUs,
+            width: vTrack.width,
+            height: vTrack.height,
+            ...(vTrack.description ? { description: vTrack.description } : {}),
+            data: s.data,
+          });
+        } else if (aTrack && s.trackId === aTrack.trackId) {
+          const frames =
+            aTrack.codec === 'pcm'
+              ? Math.floor(s.data.byteLength / (aTrack.channels * (aTrack.pcmFormat === AudioSampleFormat.S16Le ? 2 : aTrack.pcmFormat === AudioSampleFormat.S32Le ? 4 : 3)))
+              : Math.max(1, Math.round((s.duration * aTrack.sampleRate) / aTrack.timescale));
+          const ptsSamples = Math.round((s.pts * aTrack.sampleRate) / aTrack.timescale);
+          audioUnits.push({
+            codec: aTrack.codec === 'aac' ? 'opus' : aTrack.codec,
+            data: s.data,
+            sampleRate: aTrack.sampleRate,
+            channels: aTrack.channels,
+            frames,
+            ...(aTrack.pcmFormat !== undefined ? { pcmFormat: aTrack.pcmFormat } : {}),
+            ptsSamples,
+            ...(publishedMs !== undefined ? { publishedMs } : {}),
+          });
+        }
+      }
+
+      if (videoUnits.length > 0) {
+        this.cfg.sink.onVideoUnits?.(videoUnits, { bytes: bytes.byteLength });
+      }
+      if (audioUnits.length > 0) {
+        this.cfg.sink.onUnits(audioUnits, { bytes: bytes.byteLength, behindMs });
+      }
+      return;
+    }
+
+    // Fallback: SoundKit SKT2 or opaque audio part
+    const units = extractAudioFrames(bytes, this.cfg.codec, this.cfg.sampleRate, this.cfg.channels, this.cfg.frameUs).map((u) => {
+      const pts = this.ptsCounter;
+      this.ptsCounter += u.frames;
+      return {
+        ...u,
+        ptsSamples: pts,
+        ...(publishedMs !== undefined ? { publishedMs } : {}),
+      };
+    });
+    if (units.length > 0) {
+      this.cfg.sink.onUnits(units, { bytes: bytes.byteLength, behindMs });
     }
   }
 }
@@ -344,9 +548,13 @@ function sleepMs(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(signal.reason);
     const id = setTimeout(resolve, ms);
-    signal.addEventListener('abort', () => {
-      clearTimeout(id);
-      reject(signal.reason);
-    }, { once: true });
+    signal.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(id);
+        reject(signal.reason);
+      },
+      { once: true },
+    );
   });
 }

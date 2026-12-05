@@ -74,10 +74,11 @@ canvas {
 `;
 
 export class WaveyPlayerElement extends HTMLElement {
-  static observedAttributes = ['api', 'token', 'stream', 'transport', 'region', 'edges', 'title', 'loopback'];
+  static observedAttributes = ['api', 'token', 'stream', 'transport', 'region', 'edges', 'title', 'loopback', 'hls-url', 'rtc-url'];
 
   private readonly engine = new WaveyPlayerEngine();
   private readonly root: ShadowRoot;
+  private videoCanvas: HTMLCanvasElement | null = null;
   private canvas: HTMLCanvasElement | null = null;
   private playing = false;
   private lastMeter: AudioMeterFrame | null = null;
@@ -102,19 +103,29 @@ export class WaveyPlayerElement extends HTMLElement {
   async play(): Promise<void> {
     this.setError('');
     const token = this.getAttribute('token')?.trim();
-    const isLoopback = this.hasAttribute('loopback') || !token;
+    const hlsUrl = this.getAttribute('hls-url')?.trim();
+    const rtcUrl = this.getAttribute('rtc-url')?.trim();
+    const isLoopback = this.hasAttribute('loopback') || (!token && !hlsUrl && !rtcUrl);
     const pref = (this.getAttribute('transport') as TransportPreference) || 'auto';
     const edgesAttr = this.getAttribute('edges');
     const edges = edgesAttr ? edgesAttr.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
 
+    if (this.videoCanvas) this.engine.setVideoCanvas(this.videoCanvas);
+
     try {
-      if (isLoopback) {
+      if (hlsUrl) {
+        if (this.videoCanvas) this.videoCanvas.style.display = 'block';
+        await this.engine.connectDirectLlHls(hlsUrl, { canvas: this.videoCanvas });
+      } else if (rtcUrl) {
+        if (this.videoCanvas) this.videoCanvas.style.display = 'block';
+        await this.engine.connectDirectWebRtcUdp(rtcUrl, { canvas: this.videoCanvas });
+      } else if (isLoopback) {
         await this.engine.startLoopback({
           transportLabel: pref === 'auto' ? 'webtransport' : pref,
           edgeNode: edges?.[0] ?? 'lon-edge-1',
           edgeRegion: this.getAttribute('region') ?? 'gb-lon',
         });
-      } else {
+      } else if (token) {
         await this.engine.connect({
           apiUrl: this.getAttribute('api') || 'https://api.wavey.io',
           token,
@@ -157,7 +168,8 @@ export class WaveyPlayerElement extends HTMLElement {
             <button class="play" id="btn-play" aria-label="Play">&#9654;</button>
           </div>
         </div>
-        <canvas width="640" height="124"></canvas>
+        <canvas id="video-stage" width="640" height="360" style="display:none;height:auto;aspect-ratio:16/9;margin-top:12px;"></canvas>
+        <canvas id="audio-meter" width="640" height="124"></canvas>
         <div class="hud" id="hud">
           <div class="metric"><div class="k">Glass-to-Ear</div><div class="v" id="m-lat">—</div></div>
           <div class="metric"><div class="k">Buffer</div><div class="v" id="m-buf">—</div></div>
@@ -169,7 +181,8 @@ export class WaveyPlayerElement extends HTMLElement {
         <div class="err" id="err"></div>
       </div>
     `;
-    this.canvas = this.root.querySelector('canvas');
+    this.videoCanvas = this.root.getElementById('video-stage') as HTMLCanvasElement | null;
+    this.canvas = this.root.getElementById('audio-meter') as HTMLCanvasElement | null;
     this.root.getElementById('btn-play')?.addEventListener('click', () => {
       if (this.playing) this.stop();
       else void this.play();
@@ -211,7 +224,10 @@ export class WaveyPlayerElement extends HTMLElement {
     set('m-lat', t.latencyMs !== null ? `${t.latencyMs} ms` : `${t.bufferMs} ms buf`);
     set('m-buf', `${t.bufferMs} / ${t.targetMs} ms`);
     set('m-edge', `${t.edgeNode} (${t.edgeRegion})`);
-    set('m-codec', `${t.codec.toUpperCase()} · ${t.bitrateKbps} kbps`);
+    set('m-codec', t.video ? `${t.video.codec} ${t.video.width}x${t.video.height}@${t.video.fps}fps` : `${t.codec.toUpperCase()} · ${t.bitrateKbps} kbps`);
+    if (t.video && t.video.decodedFrames > 0 && this.videoCanvas) {
+      this.videoCanvas.style.display = 'block';
+    }
     set('m-lufs', this.lastMeter ? `${this.lastMeter.lufs.toFixed(1)} LUFS` : '—');
     set('m-qoe', `${t.underruns} / ${t.raptorqRepairs}`);
     this.dispatchEvent(new CustomEvent('wavey-telemetry', { detail: t }));

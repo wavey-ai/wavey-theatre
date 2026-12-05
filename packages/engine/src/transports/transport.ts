@@ -2,6 +2,7 @@
 
 import type { AudioSampleFormat } from '../aep1';
 import type { CodecKind, TransportKind } from '../types';
+import type { EncodedVideoUnit } from '../video/video-player';
 
 export interface EncodedAudioUnit {
   codec: CodecKind;
@@ -29,6 +30,7 @@ export interface TransportFailure {
 
 export interface TransportSink {
   onUnits(units: EncodedAudioUnit[], meta: { bytes: number; behindMs?: number; raptorqRepairs?: number }): void;
+  onVideoUnits?(units: EncodedVideoUnit[], meta: { bytes: number; droppedVideoFrames?: number; needsKeyframe?: boolean }): void;
   onLoss(lostUnits: number): void;
   onArrivalGap(gapMs: number): void;
   onFailure(failure: TransportFailure): void;

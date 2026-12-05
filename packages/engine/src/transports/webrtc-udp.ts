@@ -3,6 +3,7 @@
 // head-of-line blocking — works in Safari, Firefox, and Chromium when WebTransport is unavailable.
 
 import { Aep1Reassembler, subscriptionMessage, type FecDecoder } from '../aep1';
+import { isVep1Datagram, Vep1Reassembler } from '../vep1';
 import { payloadKindToCodec, type EncodedAudioUnit, type MediaTransport, type TransportSink } from './transport';
 
 export interface WebRtcUdpConfig {
@@ -26,6 +27,7 @@ export class WebRtcUdpLane implements MediaTransport {
   readonly isUnreliableUdp = true;
   private readonly cfg: WebRtcUdpConfig;
   private readonly reassembler: Aep1Reassembler;
+  private readonly videoReassembler = new Vep1Reassembler();
   private readonly now: () => number;
   private pc: RTCPeerConnection | undefined;
   private dc: RTCDataChannel | undefined;
@@ -155,6 +157,36 @@ export class WebRtcUdpLane implements MediaTransport {
     }
 
     this.lastDatagramAt = this.now();
+    if (isVep1Datagram(bytes)) {
+      const prevDrops = this.videoReassembler.stats.droppedIncompleteFrames;
+      const vFrame = this.videoReassembler.push(bytes);
+      if (vFrame) {
+        this.gotMedia = true;
+        const t = this.now();
+        if (this.lastArrival !== undefined) this.cfg.sink.onArrivalGap(t - this.lastArrival);
+        this.lastArrival = t;
+        this.cfg.sink.onVideoUnits?.(
+          [
+            {
+              codec: vFrame.codec,
+              isKeyframe: vFrame.isKeyframe,
+              ptsUs: vFrame.ptsUs,
+              ...(vFrame.widthHint ? { width: vFrame.widthHint } : {}),
+              ...(vFrame.heightHint ? { height: vFrame.heightHint } : {}),
+              ...(vFrame.description ? { description: vFrame.description } : {}),
+              data: vFrame.data,
+            },
+          ],
+          {
+            bytes: bytes.byteLength,
+            droppedVideoFrames: this.videoReassembler.stats.droppedIncompleteFrames - prevDrops,
+            needsKeyframe: this.videoReassembler.stats.needsKeyframe,
+          },
+        );
+      }
+      return;
+    }
+
     const epochs = this.reassembler.push(bytes);
     if (epochs.length === 0) return;
     this.gotMedia = true;
