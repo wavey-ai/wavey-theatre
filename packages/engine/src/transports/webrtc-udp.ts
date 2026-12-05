@@ -3,6 +3,13 @@
 // head-of-line blocking — works in Safari, Firefox, and Chromium when WebTransport is unavailable.
 
 import { Aep1Reassembler, subscriptionMessage, type FecDecoder } from '../aep1';
+import {
+  isFrameHeaderV2,
+  isRawFlacFrame,
+  parseFrameHeaderV2Stream,
+  parseWsk2Datagram,
+  splitRawFlacFrames,
+} from '../soundkit-v2';
 import { isVep1Datagram, Vep1Reassembler } from '../vep1';
 import { payloadKindToCodec, type EncodedAudioUnit, type MediaTransport, type TransportSink } from './transport';
 
@@ -158,6 +165,42 @@ export class WebRtcUdpLane implements MediaTransport {
     }
 
     this.lastDatagramAt = this.now();
+
+    // Live Needletail RelaySession -> WebRTC UDP WSK2 datagrams (Opus 1 ms FrameHeaderV2 or raw FLAC)
+    const wsk2 = parseWsk2Datagram(bytes);
+    if (wsk2) {
+      let units: EncodedAudioUnit[] = [];
+      if (isFrameHeaderV2(wsk2.payload, 0)) {
+        units = parseFrameHeaderV2Stream(wsk2.payload, {
+          publishedMs: wsk2.publishedMs,
+          fallbackPtsSamples: Number(wsk2.seq * 48n),
+        });
+      } else if (isRawFlacFrame(wsk2.payload, 0)) {
+        units = splitRawFlacFrames(wsk2.payload, {
+          sampleRate: 48_000,
+          channels: 2,
+          frameSamples: 48,
+          publishedMs: wsk2.publishedMs,
+          fallbackPtsSamples: Number(wsk2.seq * 48n),
+        });
+      }
+      if (units.length > 0) {
+        this.gotMedia = true;
+        if (this.lastEpochId !== null && wsk2.seq > this.lastEpochId + 1n) {
+          const gap = Math.min(8, Number(wsk2.seq - this.lastEpochId - 1n));
+          if (gap > 0) this.cfg.sink.onLoss(gap);
+        }
+        if (this.lastEpochId === null || wsk2.seq > this.lastEpochId) {
+          this.lastEpochId = wsk2.seq;
+        }
+        const t = this.now();
+        if (this.lastArrival !== undefined) this.cfg.sink.onArrivalGap(t - this.lastArrival);
+        this.lastArrival = t;
+        this.cfg.sink.onUnits(units, { bytes: bytes.byteLength });
+      }
+      return;
+    }
+
     if (isVep1Datagram(bytes)) {
       const prevDrops = this.videoReassembler.stats.droppedIncompleteFrames;
       const vFrame = this.videoReassembler.push(bytes);

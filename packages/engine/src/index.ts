@@ -1,6 +1,7 @@
 export * from './types';
 export * from './abr';
 export * from './aep1';
+export * from './soundkit-v2';
 export * from './vep1';
 export * from './fmp4';
 export * from './transports/transport';

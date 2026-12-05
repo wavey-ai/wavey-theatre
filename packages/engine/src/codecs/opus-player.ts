@@ -3,6 +3,7 @@
 // or WebCodecs AudioDecoder, with built-in Packet Loss Concealment (PLC) fade smoothing.
 
 import { AudioSampleFormat } from '../aep1';
+import { buildFlacStreamInfo } from '../soundkit-v2';
 import type { CodecKind, DecodedPcmFrame } from '../types';
 import type { EncodedAudioUnit } from '../transports/transport';
 
@@ -35,6 +36,8 @@ export interface OpusPlayerOptions {
   channels: 1 | 2;
   frameSamples: number;
   opusWasm?: OpusWasmModule;
+  /** Optional streaming callback invoked directly from WebCodecs AudioDecoder output (avoids per-frame flush stalls). */
+  onDecoded?: (frame: DecodedPcmFrame) => void;
 }
 
 export class WaveyAudioDecoder {
@@ -42,6 +45,7 @@ export class WaveyAudioDecoder {
   private wasmDec: OpusWasmDecoderInstance | undefined;
   private webCodecsDec: AudioDecoder | undefined;
   private pendingFrames: DecodedPcmFrame[] = [];
+  private metaQueue: { publishedMs?: number; ptsSamples?: number }[] = [];
   private lastTail: Float32Array[];
   private timestampUs = 0;
 
@@ -73,11 +77,15 @@ export class WaveyAudioDecoder {
     }
 
     const codecStr = this.opts.codec === 'flac' ? 'flac' : 'opus';
-    const support = await AD.isConfigSupported({
+    const config: AudioDecoderConfig = {
       codec: codecStr,
       sampleRate: this.opts.sampleRate,
       numberOfChannels: this.opts.channels,
-    });
+      ...(this.opts.codec === 'flac'
+        ? { description: buildFlacStreamInfo(this.opts.sampleRate, this.opts.channels, 24, this.opts.frameSamples) }
+        : {}),
+    };
+    const support = await AD.isConfigSupported(config);
     if (!support.supported) {
       throw new Error(`WebCodecs AudioDecoder does not support ${codecStr}`);
     }
@@ -94,21 +102,25 @@ export class WaveyAudioDecoder {
         }
         audioData.close();
         this.rememberTail(channels);
-        this.pendingFrames.push({
+        const meta = this.metaQueue.shift();
+        const decoded: DecodedPcmFrame = {
           channels,
           sampleRate: this.opts.sampleRate,
           frames,
-        });
+          ...(meta?.publishedMs !== undefined ? { publishedMs: meta.publishedMs } : {}),
+          ...(meta?.ptsSamples !== undefined ? { ptsSamples: meta.ptsSamples } : {}),
+        };
+        if (this.opts.onDecoded) {
+          this.opts.onDecoded(decoded);
+        } else {
+          this.pendingFrames.push(decoded);
+        }
       },
       error: () => {
         // handled via concealment on missing frames
       },
     });
-    this.webCodecsDec.configure({
-      codec: codecStr,
-      sampleRate: this.opts.sampleRate,
-      numberOfChannels: this.opts.channels,
-    });
+    this.webCodecsDec.configure(config);
     return 'webcodecs';
   }
 
@@ -154,7 +166,13 @@ export class WaveyAudioDecoder {
     }
 
     if (this.webCodecsDec && typeof EncodedAudioChunk !== 'undefined') {
+      if (this.webCodecsDec.state !== 'configured') return [];
       const durationUs = Math.round((unit.frames * 1_000_000) / unit.sampleRate);
+      this.metaQueue.push({
+        ...(unit.publishedMs !== undefined ? { publishedMs: unit.publishedMs } : {}),
+        ...(unit.ptsSamples !== undefined ? { ptsSamples: unit.ptsSamples } : {}),
+      });
+      if (this.metaQueue.length > 512) this.metaQueue.shift();
       this.webCodecsDec.decode(
         new EncodedAudioChunk({
           type: 'key',
@@ -164,13 +182,11 @@ export class WaveyAudioDecoder {
         }),
       );
       this.timestampUs += durationUs;
+      if (this.opts.onDecoded) {
+        return [];
+      }
       await this.webCodecsDec.flush();
-      const out = this.pendingFrames.splice(0, this.pendingFrames.length).map((f) => ({
-        ...f,
-        ...(unit.publishedMs !== undefined ? { publishedMs: unit.publishedMs } : {}),
-        ...(unit.ptsSamples !== undefined ? { ptsSamples: unit.ptsSamples } : {}),
-      }));
-      return out;
+      return this.pendingFrames.splice(0, this.pendingFrames.length);
     }
 
     return [this.conceal(unit.frames)];
