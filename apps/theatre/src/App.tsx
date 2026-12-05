@@ -135,7 +135,6 @@ export function App() {
   const [edgeRouterUrl] = useState(boot?.edgeRouterUrl ?? 'https://edge.wavey.io');
   const [programmeId, setProgrammeId] = useState(initialProgrammeId);
   const [programmeInfo, setProgrammeInfo] = useState<ProgrammeBootstrap | null>(boot?.programme ?? null);
-  const [cfPop, setCfPop] = useState<string>(boot?.pop ?? '');
   const [ticket, setTicket] = useState(boot?.ticket ?? initialParams.get('t') ?? '');
   const [token, setToken] = useState(boot?.token ?? initialParams.get('token') ?? '');
   const [directUrl, setDirectUrl] = useState('');
@@ -143,6 +142,7 @@ export function App() {
   const [selectedEdges, setSelectedEdges] = useState<string[]>(initialPinned);
   const [volume, setVolume] = useState(0.9);
   const [muted, setMuted] = useState(false);
+  const [playMode, setPlayMode] = useState<'none' | 'live' | 'reference'>('none');
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -183,9 +183,8 @@ export function App() {
     const qs = programmeId.trim() ? `?id=${encodeURIComponent(programmeId.trim())}` : '';
     fetch(`${edgeRouterUrl}/nearest${qs}`)
       .then((r) => (r.ok ? r.json() : null))
-      .then((d: { pop?: string; programme?: ProgrammeBootstrap; edges?: ProbedEdgeBootstrap[] } | null) => {
+      .then((d: { programme?: ProgrammeBootstrap; edges?: ProbedEdgeBootstrap[] } | null) => {
         if (!d) return;
-        if (d.pop) setCfPop(d.pop);
         if (d.programme) setProgrammeInfo(d.programme);
         if (Array.isArray(d.edges) && d.edges.length > 0) {
           setMeshEdges(d.edges.map(toMeshEdgeInfo));
@@ -195,21 +194,30 @@ export function App() {
   }, [boot, edgeRouterUrl, programmeId]);
 
   const nearestEdge = meshEdges.find((e) => e.healthy) ?? meshEdges[0];
+  const activeEdgeDisplay =
+    (selectedEdges.length > 0 ? meshEdges.find((e) => e.id === selectedEdges[0]) : undefined) ?? nearestEdge;
   const isActive = state === 'playing' || state === 'buffering' || state === 'connecting';
   const hasVideo = Boolean(telemetry?.video?.decodedFrames);
   const displayTitle =
     programmeInfo && programmeInfo.requestedId === programmeId.trim() && programmeInfo.foundInDb
       ? programmeInfo.name
       : programmeId.trim() || '';
+  const activeTransportTag = formatTransportTag(telemetry?.transport ?? transport);
 
-  async function handleConnectLive() {
+  async function handleConnectLive(
+    overrideTransport?: TransportPreference,
+    overrideEdges?: string[],
+  ) {
     setError('');
     if (!engineRef.current) return;
     if (videoCanvasRef.current) engineRef.current.setVideoCanvas(videoCanvasRef.current);
+    const activeTransport = overrideTransport ?? transport;
+    const activeEdges = overrideEdges ?? selectedEdges;
 
     if (directUrl.trim()) {
+      setPlayMode('live');
       try {
-        if (transport === 'webrtc-udp') {
+        if (activeTransport === 'webrtc-udp') {
           await engineRef.current.connectDirectWebRtcUdp(directUrl.trim(), {
             ...(ticket.trim() ? { edgeTicket: ticket.trim() } : {}),
             canvas: videoCanvasRef.current,
@@ -219,21 +227,24 @@ export function App() {
         }
         return;
       } catch (err) {
+        setPlayMode('none');
         setError(err instanceof Error ? err.message : String(err));
         return;
       }
     }
 
     if (token.trim()) {
+      setPlayMode('live');
       try {
         await engineRef.current.connect({
           apiUrl: apiUrl.trim() || 'https://api.wavey.io',
           token: token.trim(),
           ...(programmeId.trim() ? { stream: programmeId.trim() } : {}),
-          transport,
-          ...(selectedEdges.length > 0 ? { edges: selectedEdges } : {}),
+          transport: activeTransport,
+          ...(activeEdges.length > 0 ? { edges: activeEdges } : {}),
         });
       } catch (err) {
+        setPlayMode('none');
         setError(err instanceof Error ? err.message : String(err));
       }
       return;
@@ -241,13 +252,14 @@ export function App() {
 
     const cleanId = programmeId.trim();
     if (cleanId) {
+      setPlayMode('live');
       const targetStream =
         programmeInfo && programmeInfo.requestedId === cleanId ? programmeInfo.meshStreamId : cleanId;
-      const pinned = selectedEdges.length > 0 ? meshEdges.find((e) => e.id === selectedEdges[0]) : undefined;
+      const pinned = activeEdges.length > 0 ? meshEdges.find((e) => e.id === activeEdges[0]) : undefined;
       const baseOrigin = pinned?.origin ?? edgeRouterUrl;
       const tQuery = ticket.trim() ? `?t=${encodeURIComponent(ticket.trim())}` : '';
       try {
-        if (transport === 'll-hls') {
+        if (activeTransport === 'll-hls') {
           await engineRef.current.connectDirectLlHls(
             `${baseOrigin}/live/${encodeURIComponent(targetStream)}/master.m3u8${tQuery}`,
             { canvas: videoCanvasRef.current },
@@ -263,31 +275,67 @@ export function App() {
         }
         return;
       } catch (err) {
+        setPlayMode('none');
         setError(err instanceof Error ? err.message : String(err));
         return;
       }
     }
 
     // No programme configured yet: audition local 48 kHz studio reference audio cleanly
-    await handleStartReferenceAudio();
+    await handleStartReferenceAudio(activeTransport, activeEdges);
   }
 
-  async function handleStartReferenceAudio() {
+  async function handleStartReferenceAudio(
+    overrideTransport?: TransportPreference,
+    overrideEdges?: string[],
+  ) {
     setError('');
     if (!engineRef.current) return;
-    const picked = selectedEdges[0];
+    setPlayMode('reference');
+    const activeTransport = overrideTransport ?? transport;
+    const activeEdges = overrideEdges ?? selectedEdges;
+    const picked = activeEdges[0];
     const edgeInfo = meshEdges.find((e) => e.id === picked) ?? nearestEdge;
     await engineRef.current.startLoopback({
-      transportLabel: transport === 'auto' ? 'webtransport' : transport,
+      transportLabel: activeTransport === 'auto' ? 'webtransport' : activeTransport,
       edgeNode: edgeInfo?.id ?? 'gb-lon-1',
       edgeRegion: edgeInfo?.region ?? 'gb-lon',
     });
   }
 
   function handleStop() {
+    setPlayMode('none');
     engineRef.current?.stop();
     setMeter(null);
     drawIdleScope(audioCanvasRef.current);
+  }
+
+  function handleSelectTransport(next: TransportPreference) {
+    setTransport(next);
+    if (!isActive) return;
+    if (playMode === 'reference') {
+      engineRef.current?.setLoopbackMeta({
+        transportLabel: next === 'auto' ? 'webtransport' : next,
+      });
+    } else if (playMode === 'live') {
+      void handleConnectLive(next, selectedEdges);
+    }
+  }
+
+  function toggleEdge(id: string) {
+    const nextEdges = selectedEdges.includes(id) ? [] : [id];
+    setSelectedEdges(nextEdges);
+    if (!isActive) return;
+    const picked = nextEdges[0];
+    const edgeInfo = meshEdges.find((e) => e.id === picked) ?? nearestEdge;
+    if (playMode === 'reference') {
+      engineRef.current?.setLoopbackMeta({
+        edgeNode: edgeInfo?.id ?? 'gb-lon-1',
+        edgeRegion: edgeInfo?.region ?? 'gb-lon',
+      });
+    } else if (playMode === 'live') {
+      void handleConnectLive(transport, nextEdges);
+    }
   }
 
   function handlePrimaryPlayToggle() {
@@ -330,10 +378,6 @@ export function App() {
     }
   }
 
-  function toggleEdge(id: string) {
-    setSelectedEdges((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-  }
-
   function handleProgrammeChange(nextId: string) {
     setProgrammeId(nextId);
     if (typeof window !== 'undefined' && window.location.pathname.startsWith('/play')) {
@@ -357,11 +401,10 @@ export function App() {
         </div>
 
         <div className="header-actions">
-          {nearestEdge && (
+          {activeEdgeDisplay && (
             <span className="edge-whisper num">
-              {cfPop ? `${cfPop} · ` : ''}
-              {nearestEdge.region}
-              {nearestEdge.rttMs !== null && nearestEdge.rttMs !== undefined ? ` · ${nearestEdge.rttMs}ms` : ''}
+              {activeEdgeDisplay.region}
+              {activeEdgeDisplay.rttMs !== null && activeEdgeDisplay.rttMs !== undefined ? ` · ${activeEdgeDisplay.rttMs}ms` : ''}
             </span>
           )}
           <button
@@ -456,10 +499,10 @@ export function App() {
             <div className="transport-group">
               <span className="format-whisper num">
                 {telemetry
-                  ? `${telemetry.codec.toUpperCase()} · ${telemetry.sampleRate / 1000} kHz${
+                  ? `${activeTransportTag} · ${telemetry.codec.toUpperCase()} · ${telemetry.sampleRate / 1000} kHz${
                       telemetry.latencyMs !== null ? ` · ${telemetry.latencyMs} ms` : ''
                     }`
-                  : '48 kHz'}
+                  : `${activeTransportTag} · 48 kHz`}
               </span>
               <button
                 className="ctrl-btn"
@@ -560,7 +603,13 @@ export function App() {
             <section className="ops-panel">
               <div className="ops-panel-head">
                 <h2>Source &amp; Transport</h2>
-                <span className="edge-whisper">{state}</span>
+                <span className="edge-whisper">
+                  {playMode === 'reference'
+                    ? 'local reference'
+                    : playMode === 'live'
+                      ? `live · ${state}`
+                      : state}
+                </span>
               </div>
               <div className="ops-panel-body">
                 <div className="ops-tabs">
@@ -568,7 +617,7 @@ export function App() {
                     <button
                       key={t.id}
                       className={`ops-tab ${transport === t.id ? 'active' : ''}`}
-                      onClick={() => setTransport(t.id)}
+                      onClick={() => handleSelectTransport(t.id)}
                     >
                       {t.label}
                     </button>
@@ -619,27 +668,25 @@ export function App() {
                 )}
 
                 <div className="ops-btn-row">
-                  {!isActive ? (
+                  <button
+                    className="btn-pink"
+                    onClick={() => {
+                      void handleConnectLive();
+                    }}
+                  >
+                    {directUrl.trim() || token.trim() || programmeId.trim() ? 'Connect Live' : 'Play Reference'}
+                  </button>
+                  {playMode !== 'reference' && (
+                    <button
+                      className="btn-ghost"
+                      onClick={() => void handleStartReferenceAudio()}
+                    >
+                      Reference Audio (AEP1 48 kHz)
+                    </button>
+                  )}
+                  {isActive && (
                     <>
-                      <button
-                        className="btn-pink"
-                        onClick={() => {
-                          void handleConnectLive();
-                          setView('stage');
-                        }}
-                      >
-                        Connect
-                      </button>
-                      <button
-                        className="btn-ghost"
-                        onClick={() => void handleStartReferenceAudio()}
-                      >
-                        Reference Audio (AEP1 48 kHz)
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <button className="btn-pink" onClick={handleStop}>
+                      <button className="btn-ghost" onClick={handleStop}>
                         Stop
                       </button>
                       <button className="btn-ghost" onClick={() => engineRef.current?.resync()}>
@@ -657,7 +704,14 @@ export function App() {
   );
 }
 
-/* ---------- Minimal SVG Icons ---------- */
+/* ---------- Helpers & Minimal SVG Icons ---------- */
+
+function formatTransportTag(t: string): string {
+  if (t === 'webtransport') return 'WT';
+  if (t === 'webrtc-udp') return 'WEBRTC';
+  if (t === 'll-hls') return 'LL-HLS';
+  return 'AUTO';
+}
 
 function PlayIcon({ size = 20 }: { size?: number }) {
   return (
