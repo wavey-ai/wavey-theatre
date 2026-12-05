@@ -1,0 +1,27 @@
+{
+  "name": "@wavey/player-engine",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Ultra-low-latency Wavey media player engine: WebTransport (QUIC UDP), Unreliable WebRTC DataChannel (UDP), Custom Needletail LL-HLS, 1 ms Opus Custom & lossless AudioWorklet.",
+  "homepage": "https://wavey.io",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wavey-ai/wavey-theatre.git",
+    "directory": "packages/engine"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "files": ["src", "dist", "README.md"],
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "test": "vitest run"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "wavey-theatre-monorepo",
+  "private": true,
+  "type": "module",
+  "description": "Wavey Theatre & Ultra-Low-Latency Player: WebTransport, Unreliable WebRTC UDP DataChannel, Custom Needletail LL-HLS, 1 ms Opus Custom / Lossless FLAC & PCM.",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "build": "npm run build --workspaces --if-present",
+    "test": "vitest run",
+    "dev:theatre": "npm run dev -w @wavey/theatre"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

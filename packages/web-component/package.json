@@ -1,0 +1,32 @@
+{
+  "name": "@wavey/player",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Drop-in <wavey-player> Web Component for ultra-low-latency Wavey streams with live Signal Path HUD and real-time stereo metering.",
+  "homepage": "https://wavey.io",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wavey-ai/wavey-theatre.git",
+    "directory": "packages/web-component"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./dist/wavey-player.mjs": "./dist/wavey-player.mjs",
+    "./dist/wavey-player.iife.js": "./dist/wavey-player.iife.js"
+  },
+  "files": ["src", "dist", "README.md"],
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "build": "node scripts/build.mjs"
+  },
+  "dependencies": {
+    "@wavey/player-engine": "^0.1.0"
+  }
+}
