@@ -10,7 +10,46 @@ import {
 interface MeshEdgeInfo {
   id: string;
   region: string;
+  site?: string;
+  host?: string;
+  origin?: string;
   healthy: boolean;
+  rttMs?: number | null;
+  distanceKm?: number | null;
+}
+
+interface ProgrammeBootstrap {
+  requestedId: string;
+  id: string;
+  name: string;
+  meshStreamId: string;
+  codec: string;
+  frameUs: number;
+  bitrate: number;
+  channels: number;
+  status: string;
+  foundInDb: boolean;
+  distributionRegions?: string[];
+}
+
+interface ProbedEdgeBootstrap {
+  region: string;
+  site: string;
+  host: string;
+  origin: string;
+  healthy: boolean;
+  rtt_ms: number | null;
+  distance_km: number | null;
+}
+
+interface WaveyPlayBootstrap {
+  pop: string;
+  programme: ProgrammeBootstrap | null;
+  nearest: ProbedEdgeBootstrap | null;
+  edges: ProbedEdgeBootstrap[];
+  ticket: string | null;
+  token: string | null;
+  edgeRouterUrl?: string;
 }
 
 interface BeatPulse {
@@ -29,20 +68,66 @@ const TRANSPORTS: { id: TransportPreference; label: string; hint: string }[] = [
 ];
 
 const DEFAULT_GLOBAL_EDGES: MeshEdgeInfo[] = [
-  { id: 'new-edge-1', region: 'us-east', healthy: true },
-  { id: 'chi-edge-1', region: 'us-ord', healthy: true },
-  { id: 'mia-edge-1', region: 'us-mia', healthy: true },
-  { id: 'los-edge-1', region: 'us-lax', healthy: true },
-  { id: 'sao-edge-1', region: 'br-gru', healthy: true },
-  { id: 'lon-edge-1', region: 'gb-lon', healthy: true },
-  { id: 'ams-edge-1', region: 'nl-ams', healthy: true },
-  { id: 'tok-edge-1', region: 'ap-northeast', healthy: true },
-  { id: 'sin-edge-1', region: 'ap-south', healthy: true },
-  { id: 'mum-edge-1', region: 'ap-west', healthy: true },
-  { id: 'syd-edge-1', region: 'ap-southeast', healthy: true },
+  { id: 'gb-lon-1', region: 'gb-lon', site: 'London', host: 'gb-lon-1.edge.wavey.io', origin: 'https://gb-lon-1.edge.wavey.io:19444', healthy: true },
+  { id: 'nl-ams-1', region: 'nl-ams', site: 'Amsterdam', host: 'nl-ams-1.edge.wavey.io', origin: 'https://nl-ams-1.edge.wavey.io:19444', healthy: true },
+  { id: 'us-east-1', region: 'us-east', site: 'Newark', host: 'us-east-1.edge.wavey.io', origin: 'https://us-east-1.edge.wavey.io:19444', healthy: true },
+  { id: 'us-ord-1', region: 'us-ord', site: 'Chicago', host: 'us-ord-1.edge.wavey.io', origin: 'https://us-ord-1.edge.wavey.io:19444', healthy: true },
+  { id: 'us-mia-1', region: 'us-mia', site: 'Miami', host: 'us-mia-1.edge.wavey.io', origin: 'https://us-mia-1.edge.wavey.io:19444', healthy: true },
+  { id: 'us-lax-1', region: 'us-lax', site: 'Los Angeles', host: 'us-lax-1.edge.wavey.io', origin: 'https://us-lax-1.edge.wavey.io:19444', healthy: true },
+  { id: 'br-gru-1', region: 'br-gru', site: 'São Paulo', host: 'br-gru-1.edge.wavey.io', origin: 'https://br-gru-1.edge.wavey.io:19444', healthy: true },
+  { id: 'ap-northeast-1', region: 'ap-northeast', site: 'Tokyo', host: 'ap-northeast-1.edge.wavey.io', origin: 'https://ap-northeast-1.edge.wavey.io:19444', healthy: true },
+  { id: 'ap-south-1', region: 'ap-south', site: 'Singapore', host: 'ap-south-1.edge.wavey.io', origin: 'https://ap-south-1.edge.wavey.io:19444', healthy: true },
+  { id: 'ap-west-1', region: 'ap-west', site: 'Mumbai', host: 'ap-west-1.edge.wavey.io', origin: 'https://ap-west-1.edge.wavey.io:19444', healthy: true },
+  { id: 'ap-southeast-1', region: 'ap-southeast', site: 'Sydney', host: 'ap-southeast-1.edge.wavey.io', origin: 'https://ap-southeast-1.edge.wavey.io:19444', healthy: true },
 ];
 
+function getPlayBootstrap(): WaveyPlayBootstrap | null {
+  if (typeof window === 'undefined') return null;
+  const raw = (window as unknown as { __WAVEY_PLAY__?: WaveyPlayBootstrap }).__WAVEY_PLAY__;
+  return raw && typeof raw === 'object' ? raw : null;
+}
+
+function toMeshEdgeInfo(e: ProbedEdgeBootstrap): MeshEdgeInfo {
+  const id = e.host ? e.host.split('.')[0] ?? `${e.region}-1` : `${e.region}-1`;
+  return {
+    id,
+    region: e.region,
+    site: e.site,
+    host: e.host,
+    origin: e.origin,
+    healthy: e.healthy,
+    rttMs: e.rtt_ms,
+    distanceKm: e.distance_km,
+  };
+}
+
+function readInitialProgrammeId(boot: WaveyPlayBootstrap | null): string {
+  if (boot?.programme?.requestedId) return boot.programme.requestedId;
+  if (typeof window === 'undefined') return '';
+  const url = new URL(window.location.href);
+  const q = url.searchParams.get('id') ?? url.searchParams.get('stream');
+  if (q && q.trim()) return q.trim();
+  const match = url.pathname.match(/^\/play\/([^/?#]+)/);
+  if (match && match[1]) {
+    try {
+      return decodeURIComponent(match[1]);
+    } catch {
+      return match[1];
+    }
+  }
+  return '';
+}
+
 export function App() {
+  const boot = getPlayBootstrap();
+  const initialUrlParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
+  const initialProgrammeId = readInitialProgrammeId(boot);
+  const initialEdges = boot?.edges && boot.edges.length > 0 ? boot.edges.map(toMeshEdgeInfo) : DEFAULT_GLOBAL_EDGES;
+  const initialRegion = initialUrlParams.get('region');
+  const initialPinned = initialRegion
+    ? initialEdges.filter((e) => e.region === initialRegion).map((e) => e.id)
+    : [];
+
   const engineRef = useRef<WaveyPlayerEngine | null>(null);
   const videoCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -51,14 +136,25 @@ export function App() {
   const [telemetry, setTelemetry] = useState<SignalPathTelemetry | null>(null);
   const [meter, setMeter] = useState<AudioMeterFrame | null>(null);
   const [apiUrl, setApiUrl] = useState('https://api.wavey.io');
-  const [token, setToken] = useState('');
+  const [edgeRouterUrl] = useState(boot?.edgeRouterUrl ?? 'https://edge.wavey.io');
+  const [programmeId, setProgrammeId] = useState(initialProgrammeId);
+  const [programmeInfo, setProgrammeInfo] = useState<ProgrammeBootstrap | null>(boot?.programme ?? null);
+  const [cfPop, setCfPop] = useState<string>(boot?.pop ?? '');
+  const [ticket, setTicket] = useState(boot?.ticket ?? initialUrlParams.get('t') ?? '');
+  const [token, setToken] = useState(boot?.token ?? initialUrlParams.get('token') ?? '');
   const [directUrl, setDirectUrl] = useState('');
-  const [meshEdges, setMeshEdges] = useState<MeshEdgeInfo[]>(DEFAULT_GLOBAL_EDGES);
-  const [selectedEdges, setSelectedEdges] = useState<string[]>([]);
+  const [meshEdges, setMeshEdges] = useState<MeshEdgeInfo[]>(initialEdges);
+  const [selectedEdges, setSelectedEdges] = useState<string[]>(initialPinned);
   const [volume, setVolume] = useState(0.9);
   const [error, setError] = useState('');
   const [pulses, setPulses] = useState<BeatPulse[]>([
-    { id: 'init-1', icon: '🎛️', label: '48 kHz master clock locked', pts: 0, region: 'us-east' },
+    {
+      id: 'init-1',
+      icon: '🎛️',
+      label: '48 kHz master clock locked',
+      pts: 0,
+      region: boot?.nearest?.region ?? 'gb-lon',
+    },
   ]);
 
   useEffect(() => {
@@ -81,26 +177,27 @@ export function App() {
     };
   }, []);
 
-  // Load real live edges from Wavey's public read-only mesh status page
+  // Refresh live 11-region RTTs from Cloudflare Anycast Edge Router (edge.wavey.io/nearest)
   useEffect(() => {
-    fetch('https://status.wavey.io/api/mesh')
+    if (boot?.edges && boot.edges.length > 0) return;
+    if (typeof window !== 'undefined' && (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost')) {
+      return;
+    }
+    const qs = programmeId.trim() ? `?id=${encodeURIComponent(programmeId.trim())}` : '';
+    fetch(`${edgeRouterUrl}/nearest${qs}`)
       .then((r) => (r.ok ? r.json() : null))
-      .then((d: { nodes?: { id?: string; node_id?: string; role?: string; region?: string; healthy?: boolean }[] } | null) => {
-        if (!d?.nodes) return;
-        const edges = d.nodes
-          .filter((n) => (n.role ?? '').includes('edge') || (n.id ?? n.node_id ?? '').includes('edge'))
-          .map((n) => ({
-            id: n.id ?? n.node_id ?? '',
-            region: n.region ?? 'unknown',
-            healthy: n.healthy !== false,
-          }))
-          .filter((e) => e.id)
-          .sort((a, b) => a.region.localeCompare(b.region) || a.id.localeCompare(b.id));
-        setMeshEdges(edges);
+      .then((d: { pop?: string; programme?: ProgrammeBootstrap; edges?: ProbedEdgeBootstrap[] } | null) => {
+        if (!d) return;
+        if (d.pop) setCfPop(d.pop);
+        if (d.programme) setProgrammeInfo(d.programme);
+        if (Array.isArray(d.edges) && d.edges.length > 0) {
+          setMeshEdges(d.edges.map(toMeshEdgeInfo));
+        }
       })
       .catch(() => undefined);
-  }, []);
+  }, [boot, edgeRouterUrl, programmeId]);
 
+  const nearestEdge = meshEdges.find((e) => e.healthy) ?? meshEdges[0];
   const isActive = state === 'playing' || state === 'buffering' || state === 'connecting';
 
   async function handleStartLive() {
@@ -110,7 +207,10 @@ export function App() {
     if (directUrl.trim()) {
       try {
         if (transport === 'webrtc-udp') {
-          await engineRef.current.connectDirectWebRtcUdp(directUrl.trim(), { canvas: videoCanvasRef.current });
+          await engineRef.current.connectDirectWebRtcUdp(directUrl.trim(), {
+            ...(ticket.trim() ? { edgeTicket: ticket.trim() } : {}),
+            canvas: videoCanvasRef.current,
+          });
         } else {
           await engineRef.current.connectDirectLlHls(directUrl.trim(), { canvas: videoCanvasRef.current });
         }
@@ -120,30 +220,59 @@ export function App() {
         return;
       }
     }
-    if (!token.trim()) {
-      setError('Paste a listener access token (or direct LL-HLS / WHEP URL), or click "Studio AEP1 Loopback" to audition locally.');
+    if (token.trim()) {
+      try {
+        await engineRef.current.connect({
+          apiUrl: apiUrl.trim() || 'https://api.wavey.io',
+          token: token.trim(),
+          ...(programmeId.trim() ? { stream: programmeId.trim() } : {}),
+          transport,
+          ...(selectedEdges.length > 0 ? { edges: selectedEdges } : {}),
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
       return;
     }
-    try {
-      await engineRef.current.connect({
-        apiUrl: apiUrl.trim() || 'https://api.wavey.io',
-        token: token.trim(),
-        transport,
-        ...(selectedEdges.length > 0 ? { edges: selectedEdges } : {}),
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+    const cleanId = programmeId.trim();
+    if (cleanId) {
+      const targetStream =
+        programmeInfo && programmeInfo.requestedId === cleanId ? programmeInfo.meshStreamId : cleanId;
+      const pinned = selectedEdges.length > 0 ? meshEdges.find((e) => e.id === selectedEdges[0]) : undefined;
+      const baseOrigin = pinned?.origin ?? edgeRouterUrl;
+      const tQuery = ticket.trim() ? `?t=${encodeURIComponent(ticket.trim())}` : '';
+      try {
+        if (transport === 'll-hls') {
+          await engineRef.current.connectDirectLlHls(
+            `${baseOrigin}/live/${encodeURIComponent(targetStream)}/master.m3u8${tQuery}`,
+            { canvas: videoCanvasRef.current },
+          );
+        } else {
+          await engineRef.current.connectDirectWebRtcUdp(
+            `${baseOrigin}/rtc/${encodeURIComponent(targetStream)}${tQuery}`,
+            {
+              ...(ticket.trim() ? { edgeTicket: ticket.trim() } : {}),
+              canvas: videoCanvasRef.current,
+            },
+          );
+        }
+        return;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return;
+      }
     }
+    setError('Enter a Programme ULID / ID, paste a listener token or direct URL, or click "Studio AEP1 Loopback" to audition locally.');
   }
 
   async function handleStartLoopback() {
     setError('');
     if (!engineRef.current) return;
     const picked = selectedEdges[0];
-    const edgeInfo = meshEdges.find((e) => e.id === picked);
+    const edgeInfo = meshEdges.find((e) => e.id === picked) ?? nearestEdge;
     await engineRef.current.startLoopback({
       transportLabel: transport === 'auto' ? 'webtransport' : transport,
-      edgeNode: edgeInfo?.id ?? 'lon-edge-1',
+      edgeNode: edgeInfo?.id ?? 'gb-lon-1',
       edgeRegion: edgeInfo?.region ?? 'gb-lon',
     });
   }
@@ -156,9 +285,19 @@ export function App() {
     setSelectedEdges((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   }
 
+  function handleProgrammeChange(nextId: string) {
+    setProgrammeId(nextId);
+    if (typeof window !== 'undefined' && window.location.pathname.startsWith('/play')) {
+      const trimmed = nextId.trim();
+      const targetPath = trimmed ? `/play/${encodeURIComponent(trimmed)}` : '/play';
+      const qs = window.location.search;
+      window.history.replaceState(null, '', `${targetPath}${qs}`);
+    }
+  }
+
   function emitBeatPulse(icon: string, label: string) {
     const pts = telemetry?.playingPtsSamples ?? 0;
-    const region = telemetry?.edgeRegion ?? 'local';
+    const region = telemetry?.edgeRegion ?? nearestEdge?.region ?? 'local';
     setPulses((prev) => [{ id: `${Date.now()}-${Math.random()}`, icon, label, pts, region }, ...prev.slice(0, 14)]);
   }
 
@@ -185,6 +324,40 @@ export function App() {
           ))}
         </div>
       </header>
+
+      {(programmeId.trim() || cfPop) && (
+        <div className="programme-bar" aria-label="Programme and Anycast Edge Routing">
+          <div className="programme-meta">
+            {programmeId.trim() ? (
+              <>
+                <strong style={{ fontSize: 13 }}>
+                  {programmeInfo && programmeInfo.requestedId === programmeId.trim()
+                    ? programmeInfo.name
+                    : `Programme ${programmeId.trim()}`}
+                </strong>
+                <span className="pill-badge">{programmeId.trim()}</span>
+                {programmeInfo && programmeInfo.requestedId === programmeId.trim() && (
+                  <span className="pill-badge muted">
+                    {programmeInfo.codec.toUpperCase()} · {Math.round(programmeInfo.bitrate / 1000)} kbps · {programmeInfo.channels}ch
+                    {programmeInfo.foundInDb ? ` · ${programmeInfo.status}` : ''}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span style={{ color: 'var(--muted)' }}>
+                No programme selected — enter a Programme ULID/ID or visit <code>/play/&lt;ulid&gt;</code>
+              </span>
+            )}
+          </div>
+          {nearestEdge && (
+            <span className="pill-badge live">
+              {cfPop ? `PoP ${cfPop} → ` : ''}
+              {nearestEdge.host ?? nearestEdge.id}
+              {nearestEdge.rttMs !== null && nearestEdge.rttMs !== undefined ? ` · ${nearestEdge.rttMs} ms` : ` (${nearestEdge.region})`}
+            </span>
+          )}
+        </div>
+      )}
 
       <div className="grid">
         {/* Main Stage + Signal Path Lens */}
@@ -214,7 +387,7 @@ export function App() {
                     &#9654; Studio AEP1 Loopback (24-bit / 48 kHz)
                   </button>
                   <button className="btn-secondary" onClick={() => void handleStartLive()}>
-                    Connect Live Stream
+                    {programmeId.trim() ? `Connect ${programmeId.trim().slice(0, 14)}${programmeId.trim().length > 14 ? '…' : ''}` : 'Connect Live Stream'}
                   </button>
                 </>
               ) : (
@@ -267,7 +440,13 @@ export function App() {
             <span className="arrow">→</span>
             <div className="hop edge">
               <span>Active Edge</span>
-              <strong>{telemetry ? `${telemetry.edgeNode} (${telemetry.edgeRegion})` : 'standby'}</strong>
+              <strong>
+                {telemetry
+                  ? `${telemetry.edgeNode} (${telemetry.edgeRegion})`
+                  : nearestEdge
+                    ? `${nearestEdge.id} (${nearestEdge.region})`
+                    : 'standby'}
+              </strong>
             </div>
             <span className="arrow">→</span>
             <div className="hop backbone">
@@ -321,16 +500,29 @@ export function App() {
           </div>
         </div>
 
-        {/* Right Rail: Edge Pinning + Live Connect + Same-Beat Room */}
+        {/* Right Rail: Programme + Edge Pinning + Live Connect + Same-Beat Room */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div className="card">
-            <h2 className="section-title">Live Stream &amp; Edge Targeting</h2>
+            <h2 className="section-title">Programme &amp; Edge Targeting</h2>
             <div className="field">
-              <label>Wavey API</label>
-              <input value={apiUrl} onChange={(e) => setApiUrl(e.target.value)} />
+              <label>Programme ULID / Stream ID</label>
+              <input
+                placeholder="01J9WAVEYLIVE0000000000001 or 2001"
+                value={programmeId}
+                onChange={(e) => handleProgrammeChange(e.target.value)}
+              />
             </div>
             <div className="field">
-              <label>Listener Token (HS256 JWT)</label>
+              <label>Edge Ticket (NTL1, optional ?t=)</label>
+              <input
+                type="password"
+                placeholder="NTL1...."
+                value={ticket}
+                onChange={(e) => setTicket(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label>Listener Token (HS256 JWT, optional)</label>
               <input
                 type="password"
                 placeholder="eyJhbGciOiJIUzI1NiIs..."
@@ -341,25 +533,31 @@ export function App() {
             <div className="field">
               <label>Direct LL-HLS (.m3u8) or WebRTC WHEP URL (optional)</label>
               <input
-                placeholder="https://.../live/2001/index.m3u8?t=..."
+                placeholder="https://edge.wavey.io/rtc/2001?t=..."
                 value={directUrl}
                 onChange={(e) => setDirectUrl(e.target.value)}
               />
             </div>
+            <div className="field">
+              <label>Wavey API</label>
+              <input value={apiUrl} onChange={(e) => setApiUrl(e.target.value)} />
+            </div>
             <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 8 }}>
-              Pin distribution edges ({selectedEdges.length === 0 ? 'auto nearest' : `${selectedEdges.length} pinned`}):
+              Global mesh edges ({selectedEdges.length === 0 ? 'auto nearest via Cloudflare Anycast' : `${selectedEdges.length} pinned`}):
             </div>
             <div className="edge-pills">
               {meshEdges.length === 0 ? (
                 <span style={{ fontSize: 11, color: 'var(--muted)' }}>Loading live 11-region edges...</span>
               ) : (
-                meshEdges.map((e) => (
+                meshEdges.map((e, idx) => (
                   <button
                     key={e.id}
-                    className={`edge-pill ${selectedEdges.includes(e.id) ? 'selected' : ''}`}
+                    className={`edge-pill ${selectedEdges.includes(e.id) ? 'selected' : ''} ${idx === 0 && e.healthy ? 'fastest' : ''}`}
                     onClick={() => toggleEdge(e.id)}
+                    title={e.host ?? e.id}
                   >
-                    {e.id} ({e.region})
+                    {e.site ? `${e.site} (${e.region})` : `${e.id} (${e.region})`}
+                    {e.rttMs !== null && e.rttMs !== undefined ? ` · ${e.rttMs}ms` : ''}
                   </button>
                 ))
               )}
