@@ -122,7 +122,15 @@ export class WaveyVideoPlayer {
     const EVC = (globalThis as { EncodedVideoChunk?: typeof EncodedVideoChunk }).EncodedVideoChunk;
     if (!VD || !EVC) return;
 
-    const descKey = unit.description ? `${unit.description.byteLength}:${unit.description[0] ?? 0}:${unit.description[1] ?? 0}` : 'none';
+    let descKey = 'none';
+    if (unit.description) {
+      let hash = 2166136261;
+      for (let i = 0; i < unit.description.byteLength; i++) {
+        hash ^= unit.description[i]!;
+        hash = Math.imul(hash, 16777619);
+      }
+      descKey = `${unit.description.byteLength}:${hash >>> 0}`;
+    }
     const cfgKey = `${unit.codec}:${unit.width ?? 0}x${unit.height ?? 0}:${descKey}`;
 
     if (!this.decoder || this.decoder.state === 'closed' || this.configuredKey !== cfgKey) {
@@ -223,8 +231,11 @@ export class WaveyVideoPlayer {
         this.ensureRenderLoop();
       },
       error: (err: DOMException) => {
-        this.waitingForKeyframe = true;
-        this.opts.onError?.(new Error(`VideoDecoder error: ${err.message}`));
+        // Recover cleanly on the next keyframe (e.g. mid-GOP ABR rendition switch) instead of leaving decoder closed.
+        this.resetForSeek();
+        if (this.decodedFrames === 0) {
+          this.opts.onError?.(new Error(`VideoDecoder error: ${err.message}`));
+        }
       },
     });
 

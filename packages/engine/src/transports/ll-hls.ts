@@ -372,11 +372,17 @@ export class CustomLlHlsLane implements MediaTransport {
     await this.startLiveFromPlaylist(playlist);
   }
 
-  private async startLiveFromPlaylist(playlist: ParsedMediaPlaylist): Promise<void> {
+  private async startLiveFromPlaylist(
+    playlist: ParsedMediaPlaylist,
+    existing?: { gen: number; signal: AbortSignal },
+  ): Promise<void> {
+    const { gen, signal } = existing ?? this.resetLoopAbort();
     this.dvrBehindSec = 0;
     this.reportServerDvrWindow(playlist);
+    const playlistUrl = this.mediaPlaylistUrl;
     if (playlist.mapUri) {
-      await this.ensureInitSegment(playlist.mapUri, this.abort.signal);
+      await this.ensureInitSegment(playlist.mapUri, signal);
+      if (this.stopped || gen !== this.loopGen) return;
     }
 
     const parts = playlist.parts;
@@ -385,8 +391,6 @@ export class CustomLlHlsLane implements MediaTransport {
       this.cfg.mode === 'tail' ||
       (this.cfg.mode !== 'parts' && playlist.partTargetS <= 0.005 && !playlist.mapUri);
     this.lastUseTail = useTail;
-
-    const { gen, signal } = this.resetLoopAbort();
 
     if (useTail) {
       // Extract real part sequence number from the latest part URI (e.g. part97240.bin -> 97240).
@@ -403,7 +407,7 @@ export class CustomLlHlsLane implements MediaTransport {
       const seqMatch = anchorPart?.uri.match(/part(\d+)\./);
       const seqNum = seqMatch ? Number(seqMatch[1]) : null;
       this.tailSeq = seqNum !== null ? (playlist.mapUri && seqNum > 0 ? seqNum - 1 : seqNum) : null;
-      void this.tailLoop(playlist.partTargetS, gen, signal);
+      void this.tailLoop(playlist.partTargetS, gen, signal, playlistUrl, this.initSegment);
     } else {
       // Start at the latest independent (keyframe) part near the live edge for instant join!
       let startIdx = Math.max(0, parts.length - 2);
@@ -433,19 +437,30 @@ export class CustomLlHlsLane implements MediaTransport {
     this.emitAbrState();
     const nextUrl = resolvePartUrl(this.masterUrl, decision.variant.uri);
     if (nextUrl === this.mediaPlaylistUrl && !decision.switched) return;
+
+    // Abort the active rendition loop FIRST so no in-flight response from the old rendition
+    // can ever be demuxed against the new rendition's init.mp4 (avcC SPS/PPS)!
+    const { gen, signal } = this.resetLoopAbort();
     this.mediaPlaylistUrl = nextUrl;
+    this.initSegment = undefined;
+    this.loadedMapUrl = '';
     this.cfg.sink.onAbrSwitch?.({
       fromBandwidth: prevBw,
       toBandwidth: decision.variant.bandwidth,
       estimatedBps: decision.estimatedBps,
       reason: index === null ? 'auto' : 'manual',
     });
-    const playlist = await this.fetchPlaylist(this.mediaPlaylistUrl, this.abort.signal);
-    if (this.stopped) return;
-    if (this.dvrBehindSec >= 0.5) {
-      await this.seekBehindLive(this.dvrBehindSec);
-    } else {
-      await this.startLiveFromPlaylist(playlist);
+
+    try {
+      const playlist = await this.fetchPlaylist(nextUrl, signal);
+      if (this.stopped || gen !== this.loopGen) return;
+      if (this.dvrBehindSec >= 0.5) {
+        await this.seekBehindLive(this.dvrBehindSec);
+      } else {
+        await this.startLiveFromPlaylist(playlist, { gen, signal });
+      }
+    } catch {
+      if (this.stopped || signal.aborted || gen !== this.loopGen) return;
     }
   }
 
@@ -675,7 +690,13 @@ export class CustomLlHlsLane implements MediaTransport {
     }
   }
 
-  private async tailLoop(partTargetS = 0.001, gen: number = this.loopGen, signal: AbortSignal = this.loopAbort.signal): Promise<void> {
+  private async tailLoop(
+    partTargetS = 0.001,
+    gen: number = this.loopGen,
+    signal: AbortSignal = this.loopAbort.signal,
+    playlistUrl: string = this.mediaPlaylistUrl,
+    pinnedInit: ParsedInitSegment | undefined = this.initSegment,
+  ): Promise<void> {
     let after: number | null = this.tailSeq;
     const isMicroPart = partTargetS <= 0.005;
     let partsPerBatch = this.cfg.tailParts ?? (isMicroPart ? 45 : 1);
@@ -690,8 +711,9 @@ export class CustomLlHlsLane implements MediaTransport {
         }
         const tReq = Date.now();
         const tPerf = this.now();
-        const url = buildNeedletailTailUrl(this.mediaPlaylistUrl, after, partsPerBatch);
+        const url = buildNeedletailTailUrl(playlistUrl, after, partsPerBatch);
         const res = await this.fetchFn(url, { signal });
+        if (this.stopped || signal.aborted || gen !== this.loopGen) return;
         if (res.status === 410 || res.status === 429) {
           this.handleEdgeControlStatus(res);
           return;
@@ -717,6 +739,7 @@ export class CustomLlHlsLane implements MediaTransport {
 
         const tBody = this.now();
         const bytes = new Uint8Array(await res.arrayBuffer());
+        if (this.stopped || signal.aborted || gen !== this.loopGen) return;
         const bodyMs = Math.max(1, this.now() - tBody);
         const elapsedMs = Math.max(1, this.now() - tPerf);
         // Dynamically grow /tail micro-part batch modestly (capped at 65 ms) so serial HTTP/2
@@ -724,7 +747,7 @@ export class CustomLlHlsLane implements MediaTransport {
         if (isMicroPart && this.cfg.tailParts === undefined && elapsedMs > batchMs * 1.25 && partsPerBatch < 65) {
           partsPerBatch = Math.min(65, partsPerBatch + 10);
         }
-        this.emitMediaBytes(bytes, 0, publishedMs);
+        this.emitMediaBytes(bytes, 0, publishedMs, pinnedInit);
         if (seqEnd !== null && Number.isFinite(seqEnd)) {
           after = seqEnd;
         }
@@ -736,7 +759,11 @@ export class CustomLlHlsLane implements MediaTransport {
           const wireMs = elapsedMs > batchMs * 1.35 ? Math.max(bodyMs, elapsedMs - batchMs) : bodyMs;
           const decision = this.abr.observe(bytes.byteLength, wireMs);
           if (decision?.switched) {
-            this.mediaPlaylistUrl = resolvePartUrl(this.masterUrl, decision.variant.uri);
+            const nextLoop = this.resetLoopAbort();
+            const nextUrl = resolvePartUrl(this.masterUrl, decision.variant.uri);
+            this.mediaPlaylistUrl = nextUrl;
+            this.initSegment = undefined;
+            this.loadedMapUrl = '';
             this.emitAbrState();
             this.cfg.sink.onAbrSwitch?.({
               fromBandwidth: prevBw,
@@ -744,9 +771,9 @@ export class CustomLlHlsLane implements MediaTransport {
               estimatedBps: decision.estimatedBps,
               reason: decision.reason,
             });
-            const nextPl = await this.fetchPlaylist(this.mediaPlaylistUrl, signal);
-            if (!this.stopped && gen === this.loopGen) {
-              await this.startLiveFromPlaylist(nextPl);
+            const nextPl = await this.fetchPlaylist(nextUrl, nextLoop.signal);
+            if (!this.stopped && nextLoop.gen === this.loopGen) {
+              await this.startLiveFromPlaylist(nextPl, nextLoop);
             }
             return;
           }
@@ -931,7 +958,12 @@ export class CustomLlHlsLane implements MediaTransport {
     }
   }
 
-  private emitMediaBytes(bytes: Uint8Array, behindMs: number, publishedMs: number | undefined): void {
+  private emitMediaBytes(
+    bytes: Uint8Array,
+    behindMs: number,
+    publishedMs: number | undefined,
+    initSeg: ParsedInitSegment | undefined = this.initSegment,
+  ): void {
     const t = this.now();
     if (this.lastArrival !== undefined) this.cfg.sink.onArrivalGap(t - this.lastArrival);
     this.lastArrival = t;
@@ -942,13 +974,13 @@ export class CustomLlHlsLane implements MediaTransport {
       ((bytes[4] === 0x6d && bytes[5] === 0x6f && bytes[6] === 0x6f && bytes[7] === 0x66) ||
         (bytes[4] === 0x73 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70));
 
-    if (looksLikeFmp4 && this.initSegment) {
-      const samples = demuxFmp4Fragments(bytes, this.initSegment);
+    if (looksLikeFmp4 && initSeg) {
+      const samples = demuxFmp4Fragments(bytes, initSeg);
       const videoUnits: EncodedVideoUnit[] = [];
       const audioUnits: EncodedAudioUnit[] = [];
 
-      const vTrack = this.initSegment.video;
-      const aTrack = this.initSegment.audio;
+      const vTrack = initSeg.video;
+      const aTrack = initSeg.audio;
 
       for (const s of samples) {
         if (vTrack && s.trackId === vTrack.trackId) {

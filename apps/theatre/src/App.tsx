@@ -650,6 +650,7 @@ export function App() {
 
   function handleSelectQuality(raw: string) {
     setVersionsOpen(false);
+    setError('');
     if (raw === 'auto') {
       void engineRef.current?.setAbrVariant(null);
     } else {
