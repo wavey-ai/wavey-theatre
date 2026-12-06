@@ -682,10 +682,17 @@ export class CustomLlHlsLane implements MediaTransport {
           // If server advertised a PRELOAD-HINT PART, fetch it immediately (true LL-HLS zero-wait!)
           if (playlist.preloadHint?.type === 'PART') {
             const hintUrl = resolvePartUrl(this.mediaPlaylistUrl, playlist.preloadHint.uri);
+            const tReqWall = Date.now();
             const res = await this.fetchFn(hintUrl, { signal });
             if (res.ok) {
+              const availUs = res.headers.get('x-needletail-cache-available-unix-us');
               const bytes = new Uint8Array(await res.arrayBuffer());
-              this.emitMediaBytes(bytes, 0, undefined);
+              const availMs = availUs !== null && Number.isFinite(Number(availUs)) ? Number(availUs) / 1000 : null;
+              const pubMs =
+                availMs !== null && Math.abs(tReqWall - availMs) < 60_000
+                  ? availMs
+                  : tReqWall;
+              this.emitMediaBytes(bytes, 0, pubMs);
               if (this.cursor) this.cursor = { msn: this.cursor.msn, part: this.cursor.part + 1 };
               continue;
             }
@@ -1137,7 +1144,7 @@ export class CustomLlHlsLane implements MediaTransport {
     // Pipeline up to 6 part fetches concurrently over HTTP/2 so RTT never starves high-FPS parts,
     // while emitting decoded bytes strictly in sequence order.
     const WINDOW = 6;
-    const inflight = new Map<number, Promise<{ res: Response; tStart: number } | null>>();
+    const inflight = new Map<number, Promise<{ res: Response; tStart: number; tReqWall: number } | null>>();
     const launch = (idx: number) => {
       const p = parts[idx]!;
       if (p.gap) {
@@ -1146,9 +1153,10 @@ export class CustomLlHlsLane implements MediaTransport {
       }
       const partUrl = resolvePartUrl(this.mediaPlaylistUrl, p.uri);
       const tStart = this.now();
+      const tReqWall = Date.now();
       inflight.set(
         idx,
-        this.fetchFn(partUrl, { signal }).then((res) => ({ res, tStart })),
+        this.fetchFn(partUrl, { signal }).then((res) => ({ res, tStart, tReqWall })),
       );
     };
 
@@ -1166,16 +1174,24 @@ export class CustomLlHlsLane implements MediaTransport {
       const settled = await inflight.get(i);
       inflight.delete(i);
       if (!settled) continue;
-      const { res, tStart } = settled;
+      const { res, tStart, tReqWall } = settled;
       if (res.status === 410 || res.status === 429) this.handleEdgeControlStatus(res);
       if (!res.ok) {
         this.cfg.sink.onLoss(1);
         continue;
       }
+      const availUs = res.headers.get('x-needletail-cache-available-unix-us');
       const buf = new Uint8Array(await res.arrayBuffer());
       const dlMs = Math.max(1, this.now() - tStart);
       const behindMs = Math.round(Math.max(0, parts.length - 1 - i) * (p.durationS || partTargetS) * 1000);
-      this.emitMediaBytes(buf, behindMs, p.publishedMs);
+      const availMs = availUs !== null && Number.isFinite(Number(availUs)) ? Number(availUs) / 1000 : null;
+      const playlistPubMs =
+        p.publishedMs !== undefined && Math.abs(tReqWall - p.publishedMs) < 60_000 ? p.publishedMs : null;
+      const pubMs =
+        availMs !== null && Math.abs(tReqWall - availMs) < 60_000
+          ? availMs
+          : (playlistPubMs ?? tReqWall - behindMs);
+      this.emitMediaBytes(buf, behindMs, pubMs);
 
       if (this.abr) {
         const prevBw = this.abr.currentVariant?.bandwidth ?? 0;
