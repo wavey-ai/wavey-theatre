@@ -151,8 +151,10 @@ export class WaveyVideoPlayer {
 
     if (!this.decoder || this.decoder.state !== 'configured') return;
 
-    // Backpressure protection: if hardware decoder queue backs up > 6 frames, skip non-keyframes to stay at live edge.
-    if (this.decoder.decodeQueueSize > 6 && !unit.isKeyframe) {
+    // Backpressure protection: only shed non-keyframes if the hardware decoder queue backs up
+    // > 45 frames (~1.5s @ 30fps). A small threshold (like 6) falsely trips on normal HTTP/LL-HLS
+    // bursts (8–15 frames arriving in one TCP segment) and freezes video until the next keyframe!
+    if (this.decoder.decodeQueueSize > 45 && !unit.isKeyframe) {
       this.droppedFrames += 1;
       this.waitingForKeyframe = true;
       return;
@@ -196,6 +198,11 @@ export class WaveyVideoPlayer {
     this.configuredKey = '';
     this.waitingForKeyframe = true;
     this.basePtsUs = null;
+    this.lastAudioUs = null;
+    this.lastAudioAdvanceMs = 0;
+    this.decodedFrames = 0;
+    this.renderedFrames = 0;
+    this.droppedFrames = 0;
   }
 
   private reconfigure(VD: typeof VideoDecoder, unit: EncodedVideoUnit, cfgKey: string): void {
@@ -220,14 +227,19 @@ export class WaveyVideoPlayer {
           this.decodeLatencyMs = this.decodeLatencyMs === 0 ? nowMs - started : this.decodeLatencyMs * 0.8 + (nowMs - started) * 0.2;
         }
 
-        // Keep decoded queue bounded (~24 frames / 960ms) so A/V-synced frames waiting for the audio
-        // jitter buffer never get prematurely evicted while staying tightly bounded in memory.
-        while (this.queue.length >= 24) {
+        // Keep decoded queue bounded (~90 frames / 3.0s @ 30fps) so A/V-synced frames waiting
+        // behind Stable or transatlantic RTT audio buffers (>800ms) are NEVER prematurely evicted
+        // before the audio clock reaches their PTS!
+        while (this.queue.length >= 90) {
           const old = this.queue.shift();
           old?.frame.close();
           this.droppedFrames += 1;
         }
         this.queue.push({ frame, ptsUs });
+        // Paint the very first frame immediately so viewers never stare at a black canvas while audio primes.
+        if (this.renderedFrames === 0 && this.queue.length === 1) {
+          this.paintToCanvas(frame);
+        }
         this.ensureRenderLoop();
       },
       error: (err: DOMException) => {
@@ -290,7 +302,8 @@ export class WaveyVideoPlayer {
     }
 
     if (useAudioClock && audioUs !== null) {
-      // Audio-Master A/V Sync: present the freshest frame whose PTS <= audioClock + 16ms; drop stale frames > 45ms behind
+      // Audio-Master A/V Sync: present the freshest frame whose PTS <= audioClock + 16ms;
+      // drop stale frames > 45ms behind, and break out of impossible >2500ms timeline skew.
       while (this.queue.length > 0) {
         const head = this.queue[0]!;
         const driftMs = (head.ptsUs - audioUs) / 1000;
@@ -299,13 +312,14 @@ export class WaveyVideoPlayer {
           this.droppedFrames += 1;
           continue;
         }
-        if (driftMs <= 16) {
+        if (driftMs <= 16 || driftMs > 2500) {
           if (chosen) {
             chosen.frame.close();
             this.droppedFrames += 1;
           }
           chosen = this.queue.shift()!;
           this.avDriftMs = driftMs;
+          if (driftMs > 2500) break;
         } else {
           // Frame is early; wait for audio clock to catch up
           this.avDriftMs = driftMs;

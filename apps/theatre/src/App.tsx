@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import Hls from 'hls.js';
 import {
   WaveyPlayerEngine,
   type AudioMeterFrame,
@@ -191,6 +192,7 @@ export function App() {
   const videoCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const nativeVideoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsInstanceRef = useRef<Hls | null>(null);
   const phaseRef = useRef(0);
   const latencyWindowRef = useRef<{ at: number; ms: number }[]>([]);
   const lastLatencyUiAtRef = useRef(0);
@@ -202,6 +204,7 @@ export function App() {
   );
   const [nativeHls, setNativeHls] = useState<boolean>(initialParams.get('player') === 'native' || initialHls === 'native');
   const [nativeHlsUrl, setNativeHlsUrl] = useState<string>('');
+  const [nativeEngineKind, setNativeEngineKind] = useState<'safari' | 'hlsjs' | null>(null);
   const [transport, setTransport] = useState<TransportPreference>('auto');
   const initialBuf = initialParams.get('buffer');
   const [bufferProfile, setBufferProfile] = useState<BufferProfile>(
@@ -380,11 +383,132 @@ export function App() {
     : '';
   const activeTransportTag = formatTransportTag(telemetry?.transport ?? transport);
 
+  function resolveTargetEdge(overrideEdges?: string[]): MeshEdgeInfo | undefined {
+    const activeEdges = overrideEdges ?? selectedEdges;
+    return (activeEdges.length > 0 ? meshEdges.find((e) => e.id === activeEdges[0]) : undefined) ?? nearestEdge;
+  }
+
+  function buildNativeHlsUrl(overrideEdges?: string[]): string {
+    const targetEdge = resolveTargetEdge(overrideEdges);
+    const edgeOrigin = targetEdge?.origin ?? edgeRouterUrl;
+    const cleanId = programmeId.trim();
+    const targetStream = isCustomProgramme
+      ? programmeInfo && programmeInfo.requestedId === cleanId
+        ? programmeInfo.meshStreamId
+        : cleanId
+      : '3002';
+    const tQuery = ticket.trim() ? `?t=${encodeURIComponent(ticket.trim())}` : '';
+    return `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/master.m3u8${tQuery}`;
+  }
+
+  function teardownNativeVideo() {
+    if (hlsInstanceRef.current) {
+      try {
+        hlsInstanceRef.current.destroy();
+      } catch {
+        // ignore
+      }
+      hlsInstanceRef.current = null;
+    }
+    const video = nativeVideoRef.current;
+    if (video) {
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch {
+        // ignore
+      }
+    }
+    setNativeEngineKind(null);
+  }
+
+  function switchToNativeHls(overrideEdges?: string[]) {
+    setError('');
+    const url = buildNativeHlsUrl(overrideEdges);
+    setNativeHlsUrl(url);
+    setNativeHls(true);
+    void engineRef.current?.stop();
+    setState('playing');
+  }
+
+  function switchToWebCodecs(overrideHlsMode?: HlsDeliveryMode, autoStart = false) {
+    setError('');
+    if (overrideHlsMode) setHlsMode(overrideHlsMode);
+    setNativeHls(false);
+    teardownNativeVideo();
+    if (isActive || autoStart) {
+      void handleConnectLive(undefined, undefined, undefined, overrideHlsMode, false);
+    }
+  }
+
+  useEffect(() => {
+    const video = nativeVideoRef.current;
+    if (!nativeHls || !isVideoProgramme || !nativeHlsUrl || !isActive || !video) {
+      teardownNativeVideo();
+      return;
+    }
+
+    let cancelled = false;
+    teardownNativeVideo();
+    video.muted = muted;
+    video.volume = volume;
+
+    if (video.canPlayType('application/vnd.apple.mpegurl') !== '') {
+      setNativeEngineKind('safari');
+      video.src = nativeHlsUrl;
+      video.load();
+      void video.play().catch(() => undefined);
+    } else if (Hls.isSupported()) {
+      setNativeEngineKind('hlsjs');
+      const hls = new Hls({
+        lowLatencyMode: true,
+        liveSyncDurationCount: 2,
+        liveMaxLatencyDurationCount: 6,
+        maxLiveSyncPlaybackRate: 1.2,
+        backBufferLength: 30,
+        enableWorker: true,
+      });
+      hlsInstanceRef.current = hls;
+      hls.loadSource(nativeHlsUrl);
+      hls.attachMedia(video);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (cancelled) return;
+        void video.play().catch(() => undefined);
+      });
+      hls.on(Hls.Events.ERROR, (_ev, data) => {
+        if (cancelled || !data.fatal) return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          hls.startLoad();
+        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          hls.recoverMediaError();
+        } else {
+          setError(`HLS error: ${data.details}`);
+        }
+      });
+    } else {
+      setError('This browser does not support Native HLS or MSE (hls.js).');
+    }
+
+    return () => {
+      cancelled = true;
+      teardownNativeVideo();
+    };
+  }, [nativeHls, isVideoProgramme, nativeHlsUrl, isActive]);
+
+  useEffect(() => {
+    const video = nativeVideoRef.current;
+    if (!video) return;
+    video.muted = muted;
+    video.volume = muted ? 0 : volume;
+  }, [muted, volume]);
+
   async function handleConnectLive(
     overrideTransport?: TransportPreference,
     overrideEdges?: string[],
     overrideRefCodec?: ReferenceCodec,
     overrideHlsMode?: HlsDeliveryMode,
+    overrideNativeHls?: boolean,
   ) {
     setError('');
     latencyWindowRef.current = [];
@@ -392,6 +516,7 @@ export function App() {
     if (!engineRef.current) return;
     if (videoCanvasRef.current) engineRef.current.setVideoCanvas(videoCanvasRef.current);
     const activeHlsMode = overrideHlsMode ?? hlsMode;
+    const useNativeHls = overrideNativeHls ?? nativeHls;
 
     const activeTransport = overrideTransport ?? transport;
     const activeEdges = overrideEdges ?? selectedEdges;
@@ -496,7 +621,7 @@ export function App() {
         ? `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/master.m3u8${tQuery}`
         : `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/stream.m3u8${tQuery}`;
       setNativeHlsUrl(hlsPlaylistUrl);
-      if (nativeHls && isVideoStream) {
+      if (useNativeHls && isVideoStream) {
         await engineRef.current.stop();
         setState('playing');
         return;
@@ -566,7 +691,9 @@ export function App() {
   }
 
   function handleStop() {
+    teardownNativeVideo();
     engineRef.current?.stop();
+    setState('stopped');
     setMeter(null);
     latencyWindowRef.current = [];
     setLatency4s(null);
@@ -596,7 +723,11 @@ export function App() {
     const nextEdges = selectedEdges.includes(id) ? [] : [id];
     setSelectedEdges(nextEdges);
     if (isActive) {
-      void handleConnectLive(transport, nextEdges, refCodec);
+      if (nativeHls && isVideoProgramme) {
+        switchToNativeHls(nextEdges);
+      } else {
+        void handleConnectLive(transport, nextEdges, refCodec);
+      }
     }
   }
 
@@ -742,40 +873,25 @@ export function App() {
 
         <div className="header-actions">
           <span className="format-whisper num">
-            {telemetry
-              ? `${activeTransportTag} · ${displayCodecLabel} · ${telemetry.sampleRate / 1000} kHz`
-              : `${isVideoProgramme && transport === 'auto' ? 'LL-HLS' : activeTransportTag} · ${displayCodecLabel} · 48 kHz`}
+            {nativeHls && isVideoProgramme
+              ? `${nativeEngineKind === 'safari' ? 'NATIVE HLS (Safari)' : 'NATIVE HLS (hls.js)'} · ${displayCodecLabel} · 48 kHz`
+              : telemetry
+                ? `${activeTransportTag} · ${displayCodecLabel} · ${telemetry.sampleRate / 1000} kHz`
+                : `${isVideoProgramme && transport === 'auto' ? 'LL-HLS' : activeTransportTag} · ${displayCodecLabel} · 48 kHz`}
           </span>
           {isVideoProgramme && (
             <div className="buffer-switch" role="group" aria-label="Video player engine">
               <button
                 className={!nativeHls ? 'active' : ''}
-                onClick={() => {
-                  setNativeHls(false);
-                  if (nativeVideoRef.current) {
-                    nativeVideoRef.current.pause();
-                    nativeVideoRef.current.removeAttribute('src');
-                  }
-                  if (isActive) void handleConnectLive();
-                }}
+                onClick={() => switchToWebCodecs(undefined, isActive)}
                 title="Custom zero-MSE WebCodecs + AudioWorklet LL-HLS player"
               >
                 WebCodecs
               </button>
               <button
                 className={nativeHls ? 'active' : ''}
-                onClick={() => {
-                  const targetEdge = resolveSelectedEdge();
-                  const edgeOrigin = targetEdge?.origin ?? edgeRouterUrl;
-                  const targetStream = programmeInfo?.meshStreamId ?? '3002';
-                  const tQuery = ticket.trim() ? `?t=${encodeURIComponent(ticket.trim())}` : '';
-                  const url = `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/master.m3u8${tQuery}`;
-                  setNativeHlsUrl(url);
-                  setNativeHls(true);
-                  void engineRef.current?.stop();
-                  setState('playing');
-                }}
-                title="Browser native <video> HLS playback (AVFoundation on Safari/iOS/macOS)"
+                onClick={() => switchToNativeHls()}
+                title="Native <video> HLS playback (AVFoundation on Safari, hls.js LL-HLS MSE on Chrome/Firefox)"
               >
                 Native HLS
               </button>
@@ -835,35 +951,35 @@ export function App() {
           className={`screen-frame ${isActive ? 'live' : ''}`}
           style={{ display: view === 'stage' ? 'block' : 'none' }}
         >
-          {nativeHls && isVideoProgramme ? (
-            <video
-              ref={nativeVideoRef}
-              className="stage-canvas"
-              src={nativeHlsUrl || undefined}
-              controls
-              autoPlay
-              playsInline
-              muted={muted}
-              style={{ display: 'block', width: '100%', height: '100%', background: '#000', objectFit: 'contain' }}
-            />
-          ) : (
-            <>
-              <canvas
-                ref={videoCanvasRef}
-                className="stage-canvas"
-                width={1280}
-                height={720}
-                style={{ display: hasVideo ? 'block' : 'none' }}
-              />
-              <canvas
-                ref={audioCanvasRef}
-                className="stage-canvas"
-                width={1280}
-                height={720}
-                style={{ display: hasVideo ? 'none' : 'block' }}
-              />
-            </>
-          )}
+          <video
+            ref={nativeVideoRef}
+            className="stage-canvas"
+            controls
+            autoPlay
+            playsInline
+            muted={muted}
+            style={{
+              display: nativeHls && isVideoProgramme ? 'block' : 'none',
+              width: '100%',
+              height: '100%',
+              background: '#000',
+              objectFit: 'contain',
+            }}
+          />
+          <canvas
+            ref={videoCanvasRef}
+            className="stage-canvas"
+            width={1280}
+            height={720}
+            style={{ display: !(nativeHls && isVideoProgramme) && hasVideo ? 'block' : 'none' }}
+          />
+          <canvas
+            ref={audioCanvasRef}
+            className="stage-canvas"
+            width={1280}
+            height={720}
+            style={{ display: !(nativeHls && isVideoProgramme) && !hasVideo ? 'block' : 'none' }}
+          />
 
           {!isActive && (
             <button
@@ -960,24 +1076,12 @@ export function App() {
                   style={{ width: 'auto', padding: '0 10px', fontSize: 11, fontWeight: 600 }}
                   onClick={() => {
                     if (nativeHls) {
-                      setNativeHls(false);
-                      if (nativeVideoRef.current) {
-                        nativeVideoRef.current.pause();
-                        nativeVideoRef.current.removeAttribute('src');
-                      }
-                      void handleConnectLive();
+                      switchToWebCodecs(undefined, true);
                     } else {
-                      const targetEdge = resolveSelectedEdge();
-                      const edgeOrigin = targetEdge?.origin ?? edgeRouterUrl;
-                      const targetStream = programmeInfo?.meshStreamId ?? '3002';
-                      const tQuery = ticket.trim() ? `?t=${encodeURIComponent(ticket.trim())}` : '';
-                      setNativeHlsUrl(`${edgeOrigin}/live/${encodeURIComponent(targetStream)}/master.m3u8${tQuery}`);
-                      setNativeHls(true);
-                      void engineRef.current?.stop();
-                      setState('playing');
+                      switchToNativeHls();
                     }
                   }}
-                  title={nativeHls ? 'Switch back to Wavey WebCodecs player' : 'Switch to browser native <video> HLS playback'}
+                  title={nativeHls ? 'Switch back to Wavey WebCodecs player' : 'Switch to <video> HLS playback (Safari native / hls.js MSE)'}
                 >
                   {nativeHls ? 'WebCodecs' : 'Native HLS'}
                 </button>
@@ -1209,32 +1313,15 @@ export function App() {
                           key={m.id}
                           className={`ops-tab ${!nativeHls && hlsMode === m.id ? 'active' : ''}`}
                           title={m.tip}
-                          onClick={() => {
-                            setHlsMode(m.id);
-                            setNativeHls(false);
-                            if (nativeVideoRef.current) {
-                              nativeVideoRef.current.pause();
-                              nativeVideoRef.current.removeAttribute('src');
-                            }
-                            if (isActive || nativeHls) void handleConnectLive(undefined, undefined, undefined, m.id);
-                          }}
+                          onClick={() => switchToWebCodecs(m.id, isActive || nativeHls)}
                         >
                           {m.label}
                         </button>
                       ))}
                       <button
                         className={`ops-tab ${nativeHls ? 'active' : ''}`}
-                        title="Browser native <video> HLS playback (AVFoundation on Safari/iOS/macOS)"
-                        onClick={() => {
-                          const targetEdge = resolveSelectedEdge();
-                          const edgeOrigin = targetEdge?.origin ?? edgeRouterUrl;
-                          const targetStream = programmeInfo?.meshStreamId ?? '3002';
-                          const tQuery = ticket.trim() ? `?t=${encodeURIComponent(ticket.trim())}` : '';
-                          setNativeHlsUrl(`${edgeOrigin}/live/${encodeURIComponent(targetStream)}/master.m3u8${tQuery}`);
-                          setNativeHls(true);
-                          void engineRef.current?.stop();
-                          setState('playing');
-                        }}
+                        title="Native <video> HLS playback (AVFoundation on Safari, hls.js LL-HLS MSE on Chrome/Firefox)"
+                        onClick={() => switchToNativeHls()}
                       >
                         Native HLS (&lt;video&gt;)
                       </button>
