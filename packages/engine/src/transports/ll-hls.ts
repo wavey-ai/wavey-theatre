@@ -699,99 +699,175 @@ export class CustomLlHlsLane implements MediaTransport {
   ): Promise<void> {
     let after: number | null = this.tailSeq;
     const isMicroPart = partTargetS <= 0.005;
+    const partMs = Math.max(0.5, partTargetS * 1000);
+    const maxMicroBatch = 200;
     let partsPerBatch = this.cfg.tailParts ?? (isMicroPart ? 45 : 1);
     let retries = 0;
     const maxRetries = this.cfg.maxRetries ?? 4;
 
-    while (!this.stopped && gen === this.loopGen) {
-      try {
-        if (this.resyncPending) {
-          this.resyncPending = false;
-          after = null;
-        }
-        const tReq = Date.now();
-        const tPerf = this.now();
-        const url = buildNeedletailTailUrl(playlistUrl, after, partsPerBatch);
-        const res = await this.fetchFn(url, { signal });
-        if (this.stopped || signal.aborted || gen !== this.loopGen) return;
-        if (res.status === 410 || res.status === 429) {
-          this.handleEdgeControlStatus(res);
-          return;
-        }
-        if (!res.ok) throw new Error(`/tail HTTP ${res.status}`);
-        retries = 0;
+    // Optional 1-deep speculative HTTP/2 pipeline for micro-part streams (e.g. 1 ms Opus) when
+    // RTT exceeds maxMicroBatch*partMs (such as cross-ocean LL-HLS fallback at 250-350 ms RTT).
+    type PrefetchEntry = {
+      expectedAfter: number;
+      batch: number;
+      tReq: number;
+      tPerf: number;
+      ctrl: AbortController;
+      promise: Promise<Response>;
+    };
+    let prefetch: PrefetchEntry | null = null;
+    let highRttStreak = 0;
 
-        const seqEndHeader = res.headers.get('x-sequence-end') ?? res.headers.get('x-sequence');
-        const seqEnd = seqEndHeader !== null ? Number(seqEndHeader) : after !== null ? after + partsPerBatch : null;
-        const seqStartHeader = res.headers.get('x-sequence-start');
-        if (after !== null && seqStartHeader !== null) {
-          const seqStart = Number(seqStartHeader);
-          if (seqStart > after + 1) {
-            this.cfg.sink.onLoss(seqStart - after - 1);
+    const cancelPrefetch = () => {
+      if (prefetch) {
+        prefetch.ctrl.abort();
+        prefetch.promise.catch(() => undefined);
+        prefetch = null;
+      }
+    };
+    const launchFetch = (reqAfter: number | null, reqBatch: number): PrefetchEntry => {
+      const ctrl = new AbortController();
+      const onParentAbort = () => ctrl.abort();
+      if (signal.aborted) ctrl.abort();
+      else signal.addEventListener('abort', onParentAbort, { once: true });
+      const url = buildNeedletailTailUrl(playlistUrl, reqAfter, reqBatch);
+      const tReq = Date.now();
+      const tPerf = this.now();
+      const promise = this.fetchFn(url, { signal: ctrl.signal }).finally(() => {
+        signal.removeEventListener('abort', onParentAbort);
+      });
+      return { expectedAfter: reqAfter ?? -1, batch: reqBatch, tReq, tPerf, ctrl, promise };
+    };
+
+    try {
+      while (!this.stopped && gen === this.loopGen) {
+        try {
+          if (this.resyncPending) {
+            this.resyncPending = false;
+            after = null;
+            cancelPrefetch();
           }
-        }
-        const availUs = res.headers.get('x-needletail-cache-available-unix-us');
-        const batchMs = Math.round(partsPerBatch * partTargetS * 1000);
-        const publishedMs =
-          availUs !== null && Number.isFinite(Number(availUs))
-            ? Number(availUs) / 1000
-            : tReq - batchMs;
 
-        const tBody = this.now();
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        if (this.stopped || signal.aborted || gen !== this.loopGen) return;
-        const bodyMs = Math.max(1, this.now() - tBody);
-        const elapsedMs = Math.max(1, this.now() - tPerf);
-        // Dynamically grow /tail micro-part batch modestly (capped at 65 ms) so serial HTTP/2
-        // fetches outpace RTT without inflating server-side hold gaps into huge burst stalls.
-        if (isMicroPart && this.cfg.tailParts === undefined && elapsedMs > batchMs * 1.25 && partsPerBatch < 65) {
-          partsPerBatch = Math.min(65, partsPerBatch + 10);
-        }
-        this.emitMediaBytes(bytes, 0, publishedMs, pinnedInit);
-        if (seqEnd !== null && Number.isFinite(seqEnd)) {
-          after = seqEnd;
-        }
+          let active: PrefetchEntry;
+          if (prefetch && after !== null && prefetch.expectedAfter === after) {
+            active = prefetch;
+            prefetch = null;
+          } else {
+            cancelPrefetch();
+            active = launchFetch(after, partsPerBatch);
+          }
 
-        // Auto-ABR observation in /tail mode (exclude live server long-poll production wait so
-        // real-time 120ms part cadence never masquerades as slow bandwidth).
-        if (this.abr && bytes.byteLength > 0) {
-          const prevBw = this.abr.currentVariant?.bandwidth ?? 0;
-          const wireMs = elapsedMs > batchMs * 1.35 ? Math.max(bodyMs, elapsedMs - batchMs) : bodyMs;
-          const decision = this.abr.observe(bytes.byteLength, wireMs);
-          if (decision?.switched) {
-            const nextLoop = this.resetLoopAbort();
-            const nextUrl = resolvePartUrl(this.masterUrl, decision.variant.uri);
-            this.mediaPlaylistUrl = nextUrl;
-            this.initSegment = undefined;
-            this.loadedMapUrl = '';
-            this.emitAbrState();
-            this.cfg.sink.onAbrSwitch?.({
-              fromBandwidth: prevBw,
-              toBandwidth: decision.variant.bandwidth,
-              estimatedBps: decision.estimatedBps,
-              reason: decision.reason,
-            });
-            const nextPl = await this.fetchPlaylist(nextUrl, nextLoop.signal);
-            if (!this.stopped && nextLoop.gen === this.loopGen) {
-              await this.startLiveFromPlaylist(nextPl, nextLoop);
-            }
+          // When micro-part RTT already exceeded our max 200-part batch, overlap the next
+          // sequential `/tail?after=N+batch` over HTTP/2 so two 200 ms windows stay in flight.
+          if (
+            isMicroPart &&
+            after !== null &&
+            highRttStreak >= 1 &&
+            partsPerBatch >= 120 &&
+            !prefetch
+          ) {
+            prefetch = launchFetch(after + active.batch, partsPerBatch);
+          }
+
+          const res = await active.promise;
+          if (this.stopped || signal.aborted || gen !== this.loopGen) return;
+          if (res.status === 410 || res.status === 429) {
+            cancelPrefetch();
+            this.handleEdgeControlStatus(res);
             return;
           }
+          if (!res.ok) throw new Error(`/tail HTTP ${res.status}`);
+          retries = 0;
+
+          const seqEndHeader = res.headers.get('x-sequence-end') ?? res.headers.get('x-sequence');
+          const seqEnd = seqEndHeader !== null ? Number(seqEndHeader) : after !== null ? after + active.batch : null;
+          const seqStartHeader = res.headers.get('x-sequence-start');
+          if (after !== null && seqStartHeader !== null) {
+            const seqStart = Number(seqStartHeader);
+            if (seqStart > after + 1) {
+              this.cfg.sink.onLoss(seqStart - after - 1);
+            }
+          }
+          const availUs = res.headers.get('x-needletail-cache-available-unix-us');
+          const batchMs = Math.round(active.batch * partMs);
+          const publishedMs =
+            availUs !== null && Number.isFinite(Number(availUs))
+              ? Number(availUs) / 1000
+              : active.tReq - batchMs;
+
+          const tBody = this.now();
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          if (this.stopped || signal.aborted || gen !== this.loopGen) return;
+          const bodyMs = Math.max(1, this.now() - tBody);
+          const elapsedMs = Math.max(1, this.now() - active.tPerf);
+          // Dynamically grow /tail micro-part batch up to the server ceiling (200 parts = 200 ms
+          // for 1 ms Opus) proportional to observed RTT so cross-continent LL-HLS fallback never starves.
+          if (isMicroPart) {
+            if (elapsedMs > batchMs * 1.15) {
+              const targetParts = Math.ceil((elapsedMs * 1.25) / partMs);
+              partsPerBatch = Math.min(maxMicroBatch, Math.max(partsPerBatch + 25, targetParts));
+              if (elapsedMs > batchMs * 1.15 && active.batch >= 120) {
+                highRttStreak = Math.min(4, highRttStreak + 1);
+              }
+            } else if (highRttStreak > 0 && elapsedMs < batchMs * 0.9) {
+              highRttStreak -= 1;
+            }
+          }
+          this.emitMediaBytes(bytes, 0, publishedMs, pinnedInit);
+          if (seqEnd !== null && Number.isFinite(seqEnd)) {
+            if (prefetch && prefetch.expectedAfter !== seqEnd) {
+              cancelPrefetch();
+            }
+            after = seqEnd;
+          } else {
+            cancelPrefetch();
+          }
+
+          // Auto-ABR observation in /tail mode (exclude live server long-poll production wait so
+          // real-time 120ms part cadence never masquerades as slow bandwidth).
+          if (this.abr && bytes.byteLength > 0) {
+            const prevBw = this.abr.currentVariant?.bandwidth ?? 0;
+            const wireMs = elapsedMs > batchMs * 1.35 ? Math.max(bodyMs, elapsedMs - batchMs) : bodyMs;
+            const decision = this.abr.observe(bytes.byteLength, wireMs);
+            if (decision?.switched) {
+              cancelPrefetch();
+              const nextLoop = this.resetLoopAbort();
+              const nextUrl = resolvePartUrl(this.masterUrl, decision.variant.uri);
+              this.mediaPlaylistUrl = nextUrl;
+              this.initSegment = undefined;
+              this.loadedMapUrl = '';
+              this.emitAbrState();
+              this.cfg.sink.onAbrSwitch?.({
+                fromBandwidth: prevBw,
+                toBandwidth: decision.variant.bandwidth,
+                estimatedBps: decision.estimatedBps,
+                reason: decision.reason,
+              });
+              const nextPl = await this.fetchPlaylist(nextUrl, nextLoop.signal);
+              if (!this.stopped && nextLoop.gen === this.loopGen) {
+                await this.startLiveFromPlaylist(nextPl, nextLoop);
+              }
+              return;
+            }
+          }
+        } catch (err) {
+          cancelPrefetch();
+          if (this.stopped || signal.aborted || gen !== this.loopGen) return;
+          retries += 1;
+          if (retries > maxRetries) {
+            this.stop();
+            this.cfg.sink.onFailure({
+              kind: 'network',
+              message: `Needletail /tail failed: ${err instanceof Error ? err.message : String(err)}`,
+              recoverable: false,
+            });
+            return;
+          }
+          await sleepMs(Math.min(400, 50 * retries), signal).catch(() => undefined);
         }
-      } catch (err) {
-        if (this.stopped || signal.aborted || gen !== this.loopGen) return;
-        retries += 1;
-        if (retries > maxRetries) {
-          this.stop();
-          this.cfg.sink.onFailure({
-            kind: 'network',
-            message: `Needletail /tail failed: ${err instanceof Error ? err.message : String(err)}`,
-            recoverable: false,
-          });
-          return;
-        }
-        await sleepMs(Math.min(400, 50 * retries), signal).catch(() => undefined);
       }
+    } finally {
+      cancelPrefetch();
     }
   }
 

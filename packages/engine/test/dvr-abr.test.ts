@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   AbrController,
+  CustomLlHlsLane,
   formatVariantLabel,
   parseMediaPlaylist,
   WaveyPlayerEngine,
@@ -107,5 +108,77 @@ describe('30-Second Back-Cache & Dynamic LL-HLS Timeshift', () => {
     expect(backLive.behindLiveSec).toBe(0);
 
     engine.stop();
+  });
+});
+
+describe('Micro-Part Opus 1ms LL-HLS High-RTT /tail Scaling & Pipelining', () => {
+  it('scales /tail batch up to 200 parts and pipelines concurrent fetches when RTT exceeds batch duration', async () => {
+    const requestedUrls: string[] = [];
+    let inflight = 0;
+    let maxInflight = 0;
+    let fakeNow = 0;
+    let receivedUnits = 0;
+
+    const playlistBody = `#EXTM3U
+#EXT-X-VERSION:10
+#EXT-X-TARGETDURATION:1
+#EXT-X-MEDIA-SEQUENCE:100
+#EXT-X-PART-INF:PART-TARGET=0.001
+#EXT-X-PART:DURATION=0.001,URI="part1000.bin",INDEPENDENT=YES
+`;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('stream.m3u8')) {
+        return new Response(playlistBody, { status: 200 });
+      }
+      const parsed = new URL(url);
+      const after = Number(parsed.searchParams.get('after') ?? '1000');
+      const parts = Number(parsed.searchParams.get('parts') ?? '45');
+      inflight += 1;
+      maxInflight = Math.max(maxInflight, inflight);
+      // Simulate 280 ms cross-ocean RTT (UK -> Sydney) on the fake clock with tiny wall sleep
+      await new Promise((r) => setTimeout(r, 15));
+      fakeNow += 280;
+      inflight -= 1;
+      const seqStart = after + 1;
+      const seqEnd = after + parts;
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: {
+          'x-sequence-start': String(seqStart),
+          'x-sequence-end': String(seqEnd),
+        },
+      });
+    };
+
+    const lane = new CustomLlHlsLane({
+      url: 'https://ap-southeast-1.edge.wavey.io:19444/live/3003/stream.m3u8?t=test',
+      codec: 'opus-custom',
+      sampleRate: 48_000,
+      channels: 2,
+      frameUs: 1000,
+      mode: 'auto',
+      fetchImpl: mockFetch,
+      now: () => fakeNow,
+      sink: {
+        onUnits: (units) => { receivedUnits += units.length; },
+        onArrivalGap: () => {},
+        onLoss: () => {},
+        onFailure: (f) => { throw new Error(`unexpected failure: ${f.message}`); },
+      },
+    });
+
+    await lane.start();
+    await new Promise((r) => setTimeout(r, 140));
+    lane.stop();
+
+    const tailReqs = requestedUrls.filter((u) => u.includes('/tail'));
+    const batchSizes = tailReqs.map((u) => Number(new URL(u).searchParams.get('parts')));
+    expect(tailReqs.length).toBeGreaterThanOrEqual(4);
+    expect(Math.max(...batchSizes)).toBe(200);
+    expect(maxInflight).toBeGreaterThanOrEqual(2);
+    expect(receivedUnits).toBeGreaterThanOrEqual(4);
   });
 });

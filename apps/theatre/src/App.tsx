@@ -525,7 +525,7 @@ export function App() {
                 channels: 2,
                 frameUs,
                 mode: 'tail',
-                tailParts: 25,
+                tailParts: frameUs <= 2_500 ? 45 : Math.max(2, Math.round(50_000 / frameUs)),
                 ...(opusWasm ? { opusWasm } : {}),
                 ...(flacWasm ? { flacWasm } : {}),
                 ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region } : {}),
