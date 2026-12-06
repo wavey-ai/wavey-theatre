@@ -1129,6 +1129,7 @@ export class WaveyPlayerEngine {
       onArrivalGap: (gapMs: number) => this.handleArrivalGap(gapMs),
       onAbrSwitch: (info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }) => {
         this.currentBitrateKbps = Math.round(info.toBandwidth / 1000);
+        this.videoPlayer?.resetForSeek();
         this.listeners.abrSwitch?.(info);
       },
       onAbrState: (info: AbrTelemetry) => {
@@ -1169,6 +1170,7 @@ export class WaveyPlayerEngine {
       onArrivalGap: (gapMs: number) => this.handleArrivalGap(gapMs),
       onAbrSwitch: (info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }) => {
         this.currentBitrateKbps = Math.round(info.toBandwidth / 1000);
+        this.videoPlayer?.resetForSeek();
         this.listeners.abrSwitch?.(info);
       },
       onAbrState: (info: AbrTelemetry) => {
