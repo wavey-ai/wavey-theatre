@@ -173,6 +173,7 @@ export class WaveyPlayerEngine {
   private kbpsIn = 0;
   private targetMs = 65;
   private bufferProfile: BufferProfile = 'adaptive';
+  private measuredEdgeRttMs = 0;
   private lastCalmRelaxAt = Date.now();
   private lastUnderrunAt = 0;
   private lastUnderruns = 0;
@@ -220,36 +221,68 @@ export class WaveyPlayerEngine {
     return this.bufferProfile;
   }
 
+  /** Updates measured edge RTT (ms) and scales the absolute latency floor cleanly without interruption. */
+  setEdgeRttMs(rttMs: number | null | undefined): void {
+    const clean = typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs > 0 ? Math.min(1500, Math.round(rttMs)) : 0;
+    this.measuredEdgeRttMs = clean;
+    if (this.activeTransport) {
+      const floorMs = this.recipeInitMs(this.activeTransport.kind);
+      const capMs = this.recipeCapMs();
+      if (this.targetMs < floorMs) {
+        this.targetMs = Math.min(capMs, floorMs);
+        this.pushRecipeToWorklet();
+      }
+    }
+  }
+
   /** Switches buffering recipe live without disconnecting or interrupting playback. */
   setBufferProfile(profile: BufferProfile): void {
     this.bufferProfile = profile;
-    const isHls = this.activeTransport?.kind === 'll-hls';
-    const recipe = BUFFER_RECIPES[profile];
-    const initMs = this.loopbackTimer ? 36 : isHls ? recipe.hlsInitMs : recipe.udpInitMs;
-    const capMs = isHls ? recipe.hlsCapMs : recipe.udpCapMs;
+    const kind: TransportKind = this.loopbackTimer ? 'loopback' : (this.activeTransport?.kind ?? 'll-hls');
+    const initMs = this.recipeInitMs(kind);
+    const capMs = this.recipeCapMs();
     this.targetMs = Math.max(initMs, Math.min(capMs, initMs));
     this.peakGapMs = 0;
     this.lastCalmRelaxAt = Date.now();
     this.pushRecipeToWorklet();
   }
 
+  private rttFloorBoostMs(kind: TransportKind): number {
+    if (kind === 'loopback' || this.measuredEdgeRttMs <= 0) return 0;
+    const rtt = this.measuredEdgeRttMs;
+    if (kind === 'll-hls') {
+      if (this.bufferProfile === 'ultra-low') return Math.round(rtt * 1.25) + 40;
+      if (this.bufferProfile === 'stable') return Math.round(rtt * 3.0) + 220;
+      return Math.round(rtt * 2.0) + 100;
+    }
+    if (this.bufferProfile === 'ultra-low') return Math.round(rtt * 0.6);
+    if (this.bufferProfile === 'stable') return Math.round(rtt * 1.5) + 80;
+    return Math.round(rtt * 1.0) + 30;
+  }
+
   private recipeInitMs(kind: TransportKind): number {
     if (kind === 'loopback') return 36;
     const r = BUFFER_RECIPES[this.bufferProfile];
-    return kind === 'll-hls' ? r.hlsInitMs : r.udpInitMs;
+    const base = kind === 'll-hls' ? r.hlsInitMs : r.udpInitMs;
+    return Math.max(base, this.rttFloorBoostMs(kind));
   }
 
   private recipeCapMs(): number {
+    const kind: TransportKind = this.activeTransport?.kind ?? 'll-hls';
     const r = BUFFER_RECIPES[this.bufferProfile];
-    return this.activeTransport?.kind === 'll-hls' ? r.hlsCapMs : r.udpCapMs;
+    const baseCap = kind === 'll-hls' ? r.hlsCapMs : r.udpCapMs;
+    const floorMs = this.recipeInitMs(kind);
+    return Math.max(baseCap, floorMs + (this.bufferProfile === 'stable' ? 900 : 500));
   }
 
   private pushRecipeToWorklet(): void {
     if (!this.worklet) return;
     const r = BUFFER_RECIPES[this.bufferProfile];
     const targetFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
-    const slackFrames = Math.max(targetFrames, Math.round((r.slackMs * this.currentSampleRate) / 1000));
-    const hardOverFrames = Math.round((r.hardOverMs * this.currentSampleRate) / 1000);
+    const dynamicSlackMs = Math.max(r.slackMs, this.targetMs + Math.round(this.measuredEdgeRttMs * 1.2) + 120);
+    const dynamicHardOverMs = Math.max(r.hardOverMs, dynamicSlackMs + 160);
+    const slackFrames = Math.max(targetFrames, Math.round((dynamicSlackMs * this.currentSampleRate) / 1000));
+    const hardOverFrames = Math.round((dynamicHardOverMs * this.currentSampleRate) / 1000);
     this.worklet.port.postMessage({
       t: 'recipe',
       target: targetFrames,
@@ -602,9 +635,11 @@ export class WaveyPlayerEngine {
       edgeNode?: string;
       edgeRegion?: string;
       edgeSite?: string;
+      edgeRttMs?: number;
     } = {},
   ): Promise<void> {
     this.stop();
+    if (opts.edgeRttMs !== undefined) this.measuredEdgeRttMs = Math.max(0, Math.min(1500, Math.round(opts.edgeRttMs)));
     if (opts.canvas !== undefined) this.videoCanvas = opts.canvas;
     this.setState('connecting');
     this.currentCodec = opts.codec ?? 'pcm';
@@ -659,9 +694,11 @@ export class WaveyPlayerEngine {
       edgeNode?: string;
       edgeRegion?: string;
       edgeSite?: string;
+      edgeRttMs?: number;
     } = {},
   ): Promise<void> {
     this.stop();
+    if (opts.edgeRttMs !== undefined) this.measuredEdgeRttMs = Math.max(0, Math.min(1500, Math.round(opts.edgeRttMs)));
     if (opts.canvas !== undefined) this.videoCanvas = opts.canvas;
     this.setState('connecting');
     this.currentCodec = opts.codec ?? 'pcm';

@@ -700,8 +700,10 @@ export class CustomLlHlsLane implements MediaTransport {
     let after: number | null = this.tailSeq;
     const isMicroPart = partTargetS <= 0.005;
     const partMs = Math.max(0.5, partTargetS * 1000);
-    const maxMicroBatch = 200;
-    let partsPerBatch = this.cfg.tailParts ?? (isMicroPart ? 45 : 1);
+    // Keep video /tail batches <= 240 ms (max 8 parts @ 30fps) so av-mesh's ~500 ms long-poll
+    // never times out with HTTP 204 No Content.
+    const maxBatch = isMicroPart ? 200 : Math.min(8, Math.max(4, Math.ceil(240 / partMs)));
+    let partsPerBatch = Math.min(maxBatch, this.cfg.tailParts ?? (isMicroPart ? 45 : 6));
     let retries = 0;
     const maxRetries = this.cfg.maxRetries ?? 4;
 
@@ -757,13 +759,13 @@ export class CustomLlHlsLane implements MediaTransport {
             active = launchFetch(after, partsPerBatch);
           }
 
-          // When micro-part RTT already exceeded our max 200-part batch, overlap the next
-          // sequential `/tail?after=N+batch` over HTTP/2 so two 200 ms windows stay in flight.
+          // When observed RTT + transfer approaches or exceeds one batch duration, overlap the next
+          // sequential `/tail?after=N+batch` over HTTP/2 so two windows stay pipelined in flight
+          // without cross-ocean RTT starvation (works for both 1 ms audio and 25-60 fps video parts).
           if (
-            isMicroPart &&
             after !== null &&
             highRttStreak >= 1 &&
-            partsPerBatch >= 120 &&
+            (isMicroPart ? partsPerBatch >= 120 : partsPerBatch >= 6) &&
             !prefetch
           ) {
             prefetch = launchFetch(after + active.batch, partsPerBatch);
@@ -778,6 +780,15 @@ export class CustomLlHlsLane implements MediaTransport {
           }
           if (!res.ok) throw new Error(`/tail HTTP ${res.status}`);
           retries = 0;
+
+          // 204 No Content means /tail long-poll timed out waiting for partsPerBatch parts:
+          // shrink the batch immediately and retry cleanly instead of spinning on 204s.
+          if (res.status === 204) {
+            cancelPrefetch();
+            partsPerBatch = Math.max(isMicroPart ? 10 : 2, Math.floor(partsPerBatch / 2));
+            highRttStreak = 0;
+            continue;
+          }
 
           const seqEndHeader = res.headers.get('x-sequence-end') ?? res.headers.get('x-sequence');
           const seqEnd = seqEndHeader !== null ? Number(seqEndHeader) : after !== null ? after + active.batch : null;
@@ -800,18 +811,17 @@ export class CustomLlHlsLane implements MediaTransport {
           if (this.stopped || signal.aborted || gen !== this.loopGen) return;
           const bodyMs = Math.max(1, this.now() - tBody);
           const elapsedMs = Math.max(1, this.now() - active.tPerf);
-          // Dynamically grow /tail micro-part batch up to the server ceiling (200 parts = 200 ms
-          // for 1 ms Opus) proportional to observed RTT so cross-continent LL-HLS fallback never starves.
-          if (isMicroPart) {
-            if (elapsedMs > batchMs * 1.15) {
-              const targetParts = Math.ceil((elapsedMs * 1.25) / partMs);
-              partsPerBatch = Math.min(maxMicroBatch, Math.max(partsPerBatch + 25, targetParts));
-              if (elapsedMs > batchMs * 1.15 && active.batch >= 120) {
-                highRttStreak = Math.min(4, highRttStreak + 1);
-              }
-            } else if (highRttStreak > 0 && elapsedMs < batchMs * 0.9) {
-              highRttStreak -= 1;
+          // Dynamically grow /tail batch proportional to observed RTT so cross-continent LL-HLS
+          // never starves (up to 200 parts for 1 ms audio, up to ~600 ms / 18-24 parts for video).
+          if (elapsedMs > batchMs * 1.12) {
+            const targetParts = Math.ceil((elapsedMs * 1.35) / partMs);
+            const step = isMicroPart ? 25 : 3;
+            partsPerBatch = Math.min(maxBatch, Math.max(partsPerBatch + step, targetParts));
+            if (isMicroPart ? active.batch >= 120 : active.batch >= 4) {
+              highRttStreak = Math.min(4, highRttStreak + 1);
             }
+          } else if (highRttStreak > 0 && elapsedMs < batchMs * 0.85) {
+            highRttStreak -= 1;
           }
           this.emitMediaBytes(bytes, 0, publishedMs, pinnedInit);
           if (seqEnd !== null && Number.isFinite(seqEnd)) {
@@ -823,12 +833,13 @@ export class CustomLlHlsLane implements MediaTransport {
             cancelPrefetch();
           }
 
-          // Auto-ABR observation in /tail mode (exclude live server long-poll production wait so
-          // real-time 120ms part cadence never masquerades as slow bandwidth).
+          // Auto-ABR observation in /tail mode: exclude live server long-poll production wait,
+          // and ignore sub-4ms cached kernel-buffer reads that would wildly over-estimate bandwidth.
           if (this.abr && bytes.byteLength > 0) {
             const prevBw = this.abr.currentVariant?.bandwidth ?? 0;
-            const wireMs = elapsedMs > batchMs * 1.35 ? Math.max(bodyMs, elapsedMs - batchMs) : bodyMs;
-            const decision = this.abr.observe(bytes.byteLength, wireMs);
+            const excessMs = Math.max(0, elapsedMs - batchMs);
+            const wireMs = Math.max(bodyMs, excessMs > 12 ? excessMs : bodyMs);
+            const decision = wireMs >= 4 ? this.abr.observe(bytes.byteLength, wireMs) : null;
             if (decision?.switched) {
               cancelPrefetch();
               const nextLoop = this.resetLoopAbort();
