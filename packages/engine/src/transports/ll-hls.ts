@@ -443,15 +443,19 @@ export class CustomLlHlsLane implements MediaTransport {
         }
       }
       const anchor = parts[startIdx];
+      const latestPart = parts[parts.length - 1];
       const seqMatch = anchor?.uri.match(/^(.*part)(\d+)(\.[a-z0-9]+.*)$/i);
       if (seqMatch && (playlist.canBlockReload || playlist.preloadHint)) {
         const startSeq = Number(seqMatch[2]);
+        const latestMatch = latestPart?.uri.match(/part(\d+)\./i);
+        const liveHeadSeq = latestMatch ? Number(latestMatch[1]) : startSeq;
         const prefix = seqMatch[1]!;
         const suffix = seqMatch[3]!;
         void this.directBlockingPartsLoop(
           prefix,
           suffix,
           startSeq,
+          liveHeadSeq,
           playlist.partTargetS,
           gen,
           signal,
@@ -668,6 +672,7 @@ export class CustomLlHlsLane implements MediaTransport {
     uriPrefix: string,
     uriSuffix: string,
     startSeq: number,
+    liveHeadSeq: number,
     partTargetS: number,
     gen: number,
     signal: AbortSignal,
@@ -680,6 +685,10 @@ export class CustomLlHlsLane implements MediaTransport {
     let initSeg = pinnedInit;
     let nextEmitSeq = startSeq;
     let nextLaunchSeq = startSeq;
+    // Decode video from the preceding keyframe so H.264 reference frames stay intact,
+    // but only start enqueueing audio within ~3 parts (~100 ms) of the live head so
+    // startup never traps 500-900 ms of stale audio in the AudioWorklet ring!
+    let audioStartSeq = initSeg?.video ? Math.max(startSeq, liveHeadSeq - 3) : startSeq;
     let retries = 0;
     const maxRetries = this.cfg.maxRetries ?? 4;
 
@@ -741,6 +750,8 @@ export class CustomLlHlsLane implements MediaTransport {
       prefix = m[1]!;
       suffix = m[3]!;
       const targetSeq = Number(m[2]);
+      const headMatch = pl.parts[pl.parts.length - 1]!.uri.match(/part(\d+)\./i);
+      const headSeq = headMatch ? Number(headMatch[1]) : targetSeq;
       if (targetSeq > nextEmitSeq) {
         this.cfg.sink.onResync?.({
           parts: targetSeq - nextEmitSeq,
@@ -749,6 +760,7 @@ export class CustomLlHlsLane implements MediaTransport {
       }
       nextEmitSeq = targetSeq;
       nextLaunchSeq = targetSeq;
+      audioStartSeq = initSeg?.video ? Math.max(targetSeq, headSeq - 3) : targetSeq;
       return true;
     };
 
@@ -828,7 +840,7 @@ export class CustomLlHlsLane implements MediaTransport {
           availMs !== null && Math.abs(tHeadersWall - availMs) < 60_000
             ? availMs
             : tHeadersWall;
-        this.emitMediaBytes(bytes, 0, pubMs, initSeg);
+        this.emitMediaBytes(bytes, 0, pubMs, initSeg, seq < audioStartSeq);
         nextEmitSeq += 1;
         fillWindow();
 
@@ -1515,6 +1527,7 @@ export class CustomLlHlsLane implements MediaTransport {
     behindMs: number,
     publishedMs: number | undefined,
     initSeg: ParsedInitSegment | undefined = this.initSegment,
+    suppressAudio = false,
   ): void {
     const t = this.now();
     if (this.lastArrival !== undefined) this.cfg.sink.onArrivalGap(t - this.lastArrival);
@@ -1570,7 +1583,7 @@ export class CustomLlHlsLane implements MediaTransport {
       if (videoUnits.length > 0) {
         this.cfg.sink.onVideoUnits?.(videoUnits, { bytes: bytes.byteLength });
       }
-      if (audioUnits.length > 0) {
+      if (audioUnits.length > 0 && !suppressAudio) {
         this.cfg.sink.onUnits(audioUnits, { bytes: bytes.byteLength, behindMs });
       }
       return;

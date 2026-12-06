@@ -66,8 +66,8 @@ type ReferenceCodec = 'opus-custom' | 'flac';
 type HlsDeliveryMode = 'tail-stream' | 'parts' | 'tail' | 'webrtc-raptorq';
 
 const HLS_DELIVERY_MODES: { id: HlsDeliveryMode; label: string; tip: string }[] = [
+  { id: 'parts', label: 'Stateless Blocking Parts', tip: 'Default: 8-wide pipelined blocking GET part<seq>.mp4 directly ahead of live edge (0 playlist reloads, 0.5 RTT, independent H3 streams)' },
   { id: 'tail-stream', label: 'Stream Push (H2/H3)', tip: 'Single persistent HTTP/2+3 /live/tail-bundle-stream?parts=1 push (0.5 RTT)' },
-  { id: 'parts', label: 'Stateless Blocking Parts', tip: '8-wide pipelined blocking GET part<seq>.mp4 directly ahead of live edge (0 playlist reloads, 0.5 RTT, independent H3 streams)' },
   { id: 'tail', label: 'Stateless /tail Batch', tip: 'Stateless Needletail /tail?after=N&parts=K batched fetches' },
   { id: 'webrtc-raptorq', label: 'WebRTC UDP + RaptorQ', tip: 'Unreliable WebRTC DataChannel (ordered=false, maxRetransmits=0) with 0-RTT RaptorQ fountain FEC and deadline expiry' },
 ];
@@ -224,7 +224,7 @@ export function App() {
   const [hlsMode, setHlsMode] = useState<HlsDeliveryMode>(
     initialHls === 'parts' || initialHls === 'tail' || initialHls === 'tail-stream' || initialHls === 'webrtc-raptorq'
       ? initialHls
-      : 'tail-stream',
+      : 'parts',
   );
   const initialLossPct = Number(initialParams.get('loss') ?? '0') || 0;
   const initialWrqDeadline = Number(initialParams.get('deadline') ?? '80') || 80;
