@@ -625,7 +625,7 @@ export class WaveyPlayerEngine {
       sampleRate?: number;
       channels?: 1 | 2;
       frameUs?: number;
-      mode?: 'auto' | 'parts' | 'tail';
+      mode?: 'auto' | 'parts' | 'tail' | 'tail-stream';
       tailParts?: number;
       abr?: AbrConfig;
       opusWasm?: OpusWasmModule;

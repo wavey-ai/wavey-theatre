@@ -211,6 +211,21 @@ export function buildNeedletailTailUrl(playlistUrl: string, after: number | null
   return u.toString();
 }
 
+/** Builds a persistent HTTP/2 `/live/tail-bundle-stream` push URL for a numeric stream ID, preserving `?t=`. */
+export function buildTailBundleStreamUrl(playlistUrl: string, fromSeq: number, parts = 1): string | null {
+  const base = new URL(playlistUrl);
+  const m = /^\/live\/(\d+)\/[^/]+$/.exec(base.pathname);
+  if (!m) return null;
+  const ticket = base.searchParams.get('t');
+  const u = new URL('/live/tail-bundle-stream', base);
+  u.search = '';
+  u.searchParams.set('streams', m[1]!);
+  u.searchParams.set('from', String(Math.max(1, Math.floor(fromSeq))));
+  u.searchParams.set('parts', String(Math.max(1, Math.min(200, Math.floor(parts)))));
+  if (ticket) u.searchParams.set('t', ticket);
+  return u.toString();
+}
+
 /** Resolves a relative URI against the playlist URL, forwarding `?t=` if absent. */
 export function resolvePartUrl(playlistUrl: string, partUri: string): string {
   const base = new URL(playlistUrl);
@@ -267,8 +282,13 @@ export interface CustomLlHlsConfig {
   sampleRate: number;
   channels: 1 | 2;
   frameUs: number;
-  /** 'parts' = RFC 8216bis LL-HLS blocking reload; 'tail' = Needletail /tail batching; 'auto' = try parts (or /tail if enabled). */
-  mode?: 'auto' | 'parts' | 'tail';
+  /**
+   * 'tail-stream' = persistent HTTP/2+3 /live/tail-bundle-stream?parts=1 push (auto fallback to /tail);
+   * 'parts' = pure stateless RFC 8216bis LL-HLS blocking reload + pipelined part fetches;
+   * 'tail' = stateless Needletail /tail?after=N&parts=K batching;
+   * 'auto' = prefer tail-stream for video, /tail for micro-parts.
+   */
+  mode?: 'auto' | 'parts' | 'tail' | 'tail-stream';
   /** Number of parts per Needletail /tail batch (default 1 for minimum latency). */
   tailParts?: number;
   /** Optional ABR controller tuning for multivariant master playlists. */
@@ -389,6 +409,7 @@ export class CustomLlHlsLane implements MediaTransport {
     this.lastPartTargetS = playlist.partTargetS;
     const useTail =
       this.cfg.mode === 'tail' ||
+      this.cfg.mode === 'tail-stream' ||
       (this.cfg.mode !== 'parts' && playlist.partTargetS <= 0.005 && !playlist.mapUri);
     this.lastUseTail = useTail;
 
@@ -700,6 +721,19 @@ export class CustomLlHlsLane implements MediaTransport {
     let after: number | null = this.tailSeq;
     const isMicroPart = partTargetS <= 0.005;
     const partMs = Math.max(0.5, partTargetS * 1000);
+    const wantStream = this.cfg.mode === 'tail-stream' || (this.cfg.mode === 'auto' && !isMicroPart);
+    // For video / standard frame parts (partMs > 5ms), prefer persistent HTTP/2+3 push over
+    // `/live/tail-bundle-stream?streams=<id>&from=<seq>&parts=1` when mode is 'tail-stream' or 'auto'
+    // (leaving explicit 'tail' strictly on stateless /tail polling for live A/B comparison).
+    if (wantStream && !isMicroPart) {
+      const streamOutcome = await this.runTailBundleStream(partMs, gen, signal, playlistUrl, pinnedInit, after);
+      if (streamOutcome === 'stopped' || this.stopped || signal.aborted || gen !== this.loopGen) {
+        return;
+      }
+      if (typeof streamOutcome === 'number') {
+        after = streamOutcome;
+      }
+    }
     // Keep video /tail batches <= 240 ms (max 8 parts @ 30fps) so av-mesh's ~500 ms long-poll
     // never times out with HTTP 204 No Content.
     const maxBatch = isMicroPart ? 200 : Math.min(8, Math.max(4, Math.ceil(240 / partMs)));
@@ -880,6 +914,194 @@ export class CustomLlHlsLane implements MediaTransport {
     } finally {
       cancelPrefetch();
     }
+  }
+
+  /**
+   * Persistent HTTP/2 push stream via Needletail `/live/tail-bundle-stream?streams=<id>&from=<seq>&parts=1`.
+   * Delivers every fMP4 frame-part immediately over one open response body without per-part RTT stalls
+   * or multi-part server batching delay. Falls back cleanly to polling `/tail` if unsupported.
+   */
+  private async runTailBundleStream(
+    partMs: number,
+    gen: number,
+    signal: AbortSignal,
+    playlistUrl: string,
+    pinnedInit: ParsedInitSegment | undefined,
+    initialAfter: number | null,
+  ): Promise<'stopped' | 'unsupported' | number> {
+    let after = initialAfter;
+    let consecutiveErrors = 0;
+
+    while (!this.stopped && !signal.aborted && gen === this.loopGen) {
+      if (this.resyncPending) {
+        this.resyncPending = false;
+        after = null;
+      }
+      // Anchor live head sequence with one fast single-part `/tail?parts=1` fetch when needed.
+      if (after === null) {
+        try {
+          const headUrl = buildNeedletailTailUrl(playlistUrl, null, 1);
+          const headRes = await this.fetchFn(headUrl, { signal });
+          if (this.stopped || signal.aborted || gen !== this.loopGen) return 'stopped';
+          if (headRes.status === 410 || headRes.status === 429) {
+            this.handleEdgeControlStatus(headRes);
+            return 'stopped';
+          }
+          if (!headRes.ok || headRes.status === 204) return 'unsupported';
+          const seqEndH = headRes.headers.get('x-sequence-end') ?? headRes.headers.get('x-sequence');
+          const availUsH = headRes.headers.get('x-needletail-cache-available-unix-us');
+          const headBytes = new Uint8Array(await headRes.arrayBuffer());
+          if (this.stopped || signal.aborted || gen !== this.loopGen) return 'stopped';
+          const pubMs = availUsH !== null && Number.isFinite(Number(availUsH)) ? Number(availUsH) / 1000 : Date.now() - partMs;
+          if (headBytes.byteLength > 0) this.emitMediaBytes(headBytes, 0, pubMs, pinnedInit);
+          if (seqEndH !== null && Number.isFinite(Number(seqEndH))) {
+            after = Number(seqEndH);
+          } else {
+            return 'unsupported';
+          }
+        } catch {
+          return 'unsupported';
+        }
+      }
+
+      const streamUrl = buildTailBundleStreamUrl(playlistUrl, after + 1, 1);
+      if (!streamUrl) return 'unsupported';
+
+      const reqCtrl = new AbortController();
+      const onParentAbort = () => reqCtrl.abort();
+      signal.addEventListener('abort', onParentAbort, { once: true });
+
+      try {
+        const res = await this.fetchFn(streamUrl, { signal: reqCtrl.signal });
+        if (this.stopped || signal.aborted || gen !== this.loopGen) return 'stopped';
+        if (res.status === 410 || res.status === 429) {
+          this.handleEdgeControlStatus(res);
+          return 'stopped';
+        }
+        if (res.status === 404 || res.status === 405 || res.status === 400 || !res.body) {
+          return after;
+        }
+        if (!res.ok) throw new Error(`tail-bundle-stream HTTP ${res.status}`);
+
+        consecutiveErrors = 0;
+        const reader = res.body.getReader();
+        let buf = new Uint8Array(0);
+        let abrWindowBytes = 0;
+        let abrWindowStart = this.now();
+        let abrWindowFrames = 0;
+
+        try {
+          while (!this.stopped && !signal.aborted && gen === this.loopGen) {
+            if (this.resyncPending) {
+              reqCtrl.abort();
+              break;
+            }
+            const { value, done } = await reader.read();
+            if (done || !value) break;
+            if (this.stopped || signal.aborted || gen !== this.loopGen) return 'stopped';
+
+            const merged = new Uint8Array(buf.byteLength + value.byteLength);
+            merged.set(buf, 0);
+            merged.set(value, buf.byteLength);
+            buf = merged;
+
+            while (buf.byteLength >= 4) {
+              const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+              const frameLen = dv.getUint32(0, false);
+              if (frameLen < 8 || frameLen > 32 * 1024 * 1024) {
+                throw new Error(`Invalid tail-bundle-stream frame length ${frameLen}`);
+              }
+              if (buf.byteLength < 4 + frameLen) break;
+              const bundle = buf.subarray(4, 4 + frameLen);
+              buf = buf.subarray(4 + frameLen);
+
+              // Validate NTB1 magic (0x4E 0x54 0x42 0x31)
+              if (bundle[0] !== 0x4e || bundle[1] !== 0x54 || bundle[2] !== 0x42 || bundle[3] !== 0x31) {
+                throw new Error('Invalid NTB1 tail-bundle magic');
+              }
+              const bdv = new DataView(bundle.buffer, bundle.byteOffset, bundle.byteLength);
+              const entryCount = bdv.getUint16(4, false);
+              let off = 8;
+              for (let e = 0; e < entryCount; e++) {
+                if (off + 36 > bundle.byteLength) break;
+                const startSeq = Number(bdv.getBigUint64(off + 8, false));
+                const endSeq = Number(bdv.getBigUint64(off + 16, false));
+                const availUs = Number(bdv.getBigUint64(off + 24, false));
+                const payloadLen = bdv.getUint32(off + 32, false);
+                off += 36;
+                if (off + payloadLen > bundle.byteLength) break;
+                const payload = bundle.subarray(off, off + payloadLen);
+                off += payloadLen;
+
+                if (after !== null && startSeq > after + 1) {
+                  this.cfg.sink.onLoss(startSeq - after - 1);
+                }
+                const publishedMs = availUs > 0 ? availUs / 1000 : Date.now() - partMs;
+                this.emitMediaBytes(payload, 0, publishedMs, pinnedInit);
+                after = endSeq;
+                abrWindowBytes += payload.byteLength;
+                abrWindowFrames += 1;
+              }
+            }
+
+            // Smooth 1.2s ABR window observation on persistent push streams:
+            // Compare actual received frame rate vs live real-time cadence so we upgrade when
+            // keeping up smoothly and only step down if delivery genuinely falls behind real-time.
+            if (this.abr && abrWindowFrames > 0) {
+              const elapsedMs = this.now() - abrWindowStart;
+              if (elapsedMs >= 1200) {
+                const expectedMs = abrWindowFrames * partMs;
+                const currentBw = this.abr.currentVariant?.bandwidth ?? 4_000_000;
+                // When keeping up with real-time (>=90% of expected frames), report generous headroom
+                // so ABR can step up smoothly; if falling behind, report true wire throughput.
+                const wireBps = (abrWindowBytes * 8 * 1000) / Math.max(1, elapsedMs);
+                const effectiveMs =
+                  expectedMs >= elapsedMs * 0.9
+                    ? Math.max(10, (abrWindowBytes * 8 * 1000) / Math.max(wireBps, currentBw * 1.85))
+                    : elapsedMs;
+                const prevBw = currentBw;
+                const decision = this.abr.observe(abrWindowBytes, effectiveMs);
+                abrWindowBytes = 0;
+                abrWindowFrames = 0;
+                abrWindowStart = this.now();
+                if (decision?.switched) {
+                  reqCtrl.abort();
+                  const nextLoop = this.resetLoopAbort();
+                  const nextUrl = resolvePartUrl(this.masterUrl, decision.variant.uri);
+                  this.mediaPlaylistUrl = nextUrl;
+                  this.initSegment = undefined;
+                  this.loadedMapUrl = '';
+                  this.emitAbrState();
+                  this.cfg.sink.onAbrSwitch?.({
+                    fromBandwidth: prevBw,
+                    toBandwidth: decision.variant.bandwidth,
+                    estimatedBps: decision.estimatedBps,
+                    reason: decision.reason,
+                  });
+                  const nextPl = await this.fetchPlaylist(nextUrl, nextLoop.signal);
+                  if (!this.stopped && nextLoop.gen === this.loopGen) {
+                    await this.startLiveFromPlaylist(nextPl, nextLoop);
+                  }
+                  return 'stopped';
+                }
+              }
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      } catch {
+        if (this.stopped || signal.aborted || gen !== this.loopGen) return 'stopped';
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 2) {
+          return after ?? 'unsupported';
+        }
+        await sleepMs(150, signal).catch(() => undefined);
+      } finally {
+        signal.removeEventListener('abort', onParentAbort);
+      }
+    }
+    return 'stopped';
   }
 
   private handleEdgeControlStatus(res: Response): void {

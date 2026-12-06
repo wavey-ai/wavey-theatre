@@ -61,6 +61,13 @@ interface WaveyPlayBootstrap {
 
 type TheatreView = 'stage' | 'signal';
 type ReferenceCodec = 'opus-custom' | 'flac';
+type HlsDeliveryMode = 'tail-stream' | 'parts' | 'tail';
+
+const HLS_DELIVERY_MODES: { id: HlsDeliveryMode; label: string; tip: string }[] = [
+  { id: 'tail-stream', label: 'Stream Push (H2/H3)', tip: 'Single persistent HTTP/2+3 /live/tail-bundle-stream?parts=1 push (lowest latency, 0ms batching wait)' },
+  { id: 'parts', label: 'Stateless Blocking LL-HLS', tip: 'Pure RFC 8216bis stateless blocking playlist reload + 6-wide concurrent part fetches (no HoL blocking on H3)' },
+  { id: 'tail', label: 'Stateless /tail Batch', tip: 'Stateless Needletail /tail?after=N&parts=K batched fetches' },
+];
 
 const TRANSPORTS: { id: TransportPreference; label: string }[] = [
   { id: 'auto', label: 'Auto' },
@@ -189,7 +196,11 @@ export function App() {
   const lastLatencyUiAtRef = useRef(0);
 
   const [view, setView] = useState<TheatreView>(initialParams.get('view') === 'signal' ? 'signal' : 'stage');
-  const [nativeHls, setNativeHls] = useState<boolean>(initialParams.get('player') === 'native');
+  const initialHls = initialParams.get('hls');
+  const [hlsMode, setHlsMode] = useState<HlsDeliveryMode>(
+    initialHls === 'parts' || initialHls === 'tail' || initialHls === 'tail-stream' ? initialHls : 'tail-stream',
+  );
+  const [nativeHls, setNativeHls] = useState<boolean>(initialParams.get('player') === 'native' || initialHls === 'native');
   const [nativeHlsUrl, setNativeHlsUrl] = useState<string>('');
   const [transport, setTransport] = useState<TransportPreference>('auto');
   const initialBuf = initialParams.get('buffer');
@@ -373,12 +384,14 @@ export function App() {
     overrideTransport?: TransportPreference,
     overrideEdges?: string[],
     overrideRefCodec?: ReferenceCodec,
+    overrideHlsMode?: HlsDeliveryMode,
   ) {
     setError('');
     latencyWindowRef.current = [];
     setLatency4s(null);
     if (!engineRef.current) return;
     if (videoCanvasRef.current) engineRef.current.setVideoCanvas(videoCanvasRef.current);
+    const activeHlsMode = overrideHlsMode ?? hlsMode;
 
     const activeTransport = overrideTransport ?? transport;
     const activeEdges = overrideEdges ?? selectedEdges;
@@ -497,7 +510,7 @@ export function App() {
             sampleRate: 48_000,
             channels: 2,
             frameUs,
-            mode: 'tail',
+            mode: isVideoStream ? activeHlsMode : 'tail',
             tailParts: isVideoStream ? videoInitialParts : frameUs <= 2_500 ? 45 : Math.max(2, Math.round(50_000 / frameUs)),
             ...(opusWasm ? { opusWasm } : {}),
             ...(flacWasm ? { flacWasm } : {}),
@@ -743,7 +756,7 @@ export function App() {
                     nativeVideoRef.current.pause();
                     nativeVideoRef.current.removeAttribute('src');
                   }
-                  if (isActive) void handleConnect();
+                  if (isActive) void handleConnectLive();
                 }}
                 title="Custom zero-MSE WebCodecs + AudioWorklet LL-HLS player"
               >
@@ -952,7 +965,7 @@ export function App() {
                         nativeVideoRef.current.pause();
                         nativeVideoRef.current.removeAttribute('src');
                       }
-                      void handleConnect();
+                      void handleConnectLive();
                     } else {
                       const targetEdge = resolveSelectedEdge();
                       const edgeOrigin = targetEdge?.origin ?? edgeRouterUrl;
@@ -1182,6 +1195,50 @@ export function App() {
                     >
                       FLAC 24-bit (2001)
                     </button>
+                  </div>
+                )}
+
+                {isVideoProgramme && (
+                  <div style={{ marginBottom: 12 }}>
+                    <div className="ops-label" style={{ marginBottom: 6 }}>
+                      LL-HLS Delivery Mode (HTTP/2 &amp; HTTP/3 QUIC)
+                    </div>
+                    <div className="ops-tabs" style={{ marginBottom: 0 }}>
+                      {HLS_DELIVERY_MODES.map((m) => (
+                        <button
+                          key={m.id}
+                          className={`ops-tab ${!nativeHls && hlsMode === m.id ? 'active' : ''}`}
+                          title={m.tip}
+                          onClick={() => {
+                            setHlsMode(m.id);
+                            setNativeHls(false);
+                            if (nativeVideoRef.current) {
+                              nativeVideoRef.current.pause();
+                              nativeVideoRef.current.removeAttribute('src');
+                            }
+                            if (isActive || nativeHls) void handleConnectLive(undefined, undefined, undefined, m.id);
+                          }}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                      <button
+                        className={`ops-tab ${nativeHls ? 'active' : ''}`}
+                        title="Browser native <video> HLS playback (AVFoundation on Safari/iOS/macOS)"
+                        onClick={() => {
+                          const targetEdge = resolveSelectedEdge();
+                          const edgeOrigin = targetEdge?.origin ?? edgeRouterUrl;
+                          const targetStream = programmeInfo?.meshStreamId ?? '3002';
+                          const tQuery = ticket.trim() ? `?t=${encodeURIComponent(ticket.trim())}` : '';
+                          setNativeHlsUrl(`${edgeOrigin}/live/${encodeURIComponent(targetStream)}/master.m3u8${tQuery}`);
+                          setNativeHls(true);
+                          void engineRef.current?.stop();
+                          setState('playing');
+                        }}
+                      >
+                        Native HLS (&lt;video&gt;)
+                      </button>
+                    </div>
                   </div>
                 )}
 
