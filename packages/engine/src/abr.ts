@@ -13,6 +13,11 @@ export interface AbrConfig {
   stepDownCooldownMs?: number;
   /** Initial conservative bandwidth estimate in bits/sec before first sample (default 1.5 Mbps). */
   initialBps?: number;
+  /**
+   * Optional initial manual lock instead of Auto ABR.
+   * `'highest'` pins the highest-resolution (e.g. 4K / 2160p) variant immediately.
+   */
+  defaultManual?: 'highest' | number;
   now?: () => number;
 }
 
@@ -47,7 +52,28 @@ export class AbrController {
     const init = cfg.initialBps ?? 10_000_000;
     this.fastBps = init;
     this.slowBps = init;
-    this.currentIdx = this.pickBestIndex(init);
+    if (cfg.defaultManual !== undefined && this.variants.length > 0) {
+      let pinnedIdx = 0;
+      if (cfg.defaultManual === 'highest') {
+        let bestHeight = -1;
+        let bestBw = -1;
+        for (let i = 0; i < this.variants.length; i++) {
+          const v = this.variants[i]!;
+          const h = v.height ?? 0;
+          if (h > bestHeight || (h === bestHeight && v.bandwidth > bestBw)) {
+            bestHeight = h;
+            bestBw = v.bandwidth;
+            pinnedIdx = i;
+          }
+        }
+      } else {
+        pinnedIdx = Math.max(0, Math.min(this.variants.length - 1, Math.floor(cfg.defaultManual)));
+      }
+      this.manualIdx = pinnedIdx;
+      this.currentIdx = pinnedIdx;
+    } else {
+      this.currentIdx = this.pickBestIndex(init);
+    }
   }
 
   get allVariants(): readonly HlsVariant[] {

@@ -456,7 +456,8 @@ export function App() {
 
     if (video.canPlayType('application/vnd.apple.mpegurl') !== '') {
       setNativeEngineKind('safari');
-      video.src = nativeHlsUrl;
+      // Direct source media playlist (4K) so Safari AVFoundation defaults to 4K instead of Auto ABR
+      video.src = nativeHlsUrl.replace(/\/master\.m3u8(\?|$)/, '/stream.m3u8$1');
       video.load();
       void video.play().catch(() => undefined);
     } else if (Hls.isSupported()) {
@@ -472,8 +473,27 @@ export function App() {
       hlsInstanceRef.current = hls;
       hls.loadSource(nativeHlsUrl);
       hls.attachMedia(video);
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      hls.on(Hls.Events.MANIFEST_PARSED, (_ev, data) => {
         if (cancelled) return;
+        // Default to locked highest resolution (4K) instead of Auto ABR
+        if (data.levels && data.levels.length > 0) {
+          let bestIdx = 0;
+          let bestH = -1;
+          let bestBr = -1;
+          for (let i = 0; i < data.levels.length; i++) {
+            const lvl = data.levels[i]!;
+            const h = lvl.height ?? 0;
+            const br = lvl.bitrate ?? 0;
+            if (h > bestH || (h === bestH && br > bestBr)) {
+              bestH = h;
+              bestBr = br;
+              bestIdx = i;
+            }
+          }
+          hls.loadLevel = bestIdx;
+          hls.currentLevel = bestIdx;
+          hls.nextLevel = bestIdx;
+        }
         void video.play().catch(() => undefined);
       });
       hls.on(Hls.Events.ERROR, (_ev, data) => {
@@ -537,6 +557,7 @@ export function App() {
             sampleRate: 48_000,
             channels: 2,
             frameUs: 1_000,
+            abr: { defaultManual: 'highest' },
             ...(opusWasm ? { opusWasm } : {}),
             ...(flacWasm ? { flacWasm } : {}),
             canvas: videoCanvasRef.current,
@@ -637,6 +658,7 @@ export function App() {
             frameUs,
             mode: isVideoStream ? activeHlsMode : 'tail',
             tailParts: isVideoStream ? videoInitialParts : frameUs <= 2_500 ? 45 : Math.max(2, Math.round(50_000 / frameUs)),
+            ...(isVideoStream ? { abr: { defaultManual: 'highest' as const } } : {}),
             ...(opusWasm ? { opusWasm } : {}),
             ...(flacWasm ? { flacWasm } : {}),
             ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region, ...(typeof targetEdge.rttMs === 'number' ? { edgeRttMs: targetEdge.rttMs } : {}) } : {}),
