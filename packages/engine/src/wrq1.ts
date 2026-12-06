@@ -300,6 +300,12 @@ export class Wrq1Receiver {
     return { objects: out, expired };
   }
 
+  /** Flushes queued/pending media parts and snaps cleanly to the next incoming live keyframe. */
+  resync(): void {
+    this.clearMediaState();
+    this.startedAtMs = this.now();
+  }
+
   dispose(): void {
     if (this.pendingInit) {
       this.freePending(this.pendingInit);

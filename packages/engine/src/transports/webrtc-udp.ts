@@ -439,6 +439,14 @@ export class WebRtcUdpLane implements MediaTransport {
     this.cfg.sink.onFailure({ kind: 'unavailable', message, recoverable: false });
   }
 
+  resync(): void {
+    if (this.stopped) return;
+    this.wrqReceiver.resync();
+    this.wsk2Reorder.clear();
+    this.wsk2NextSeq = null;
+    this.lastArrival = undefined;
+  }
+
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;

@@ -317,6 +317,7 @@ export class CustomLlHlsLane implements MediaTransport {
   private initSegment: ParsedInitSegment | undefined;
   private loadedMapUrl = '';
   private resyncPending = false;
+  private directResyncWake: (() => void) | null = null;
   private lastArrival: number | undefined;
   private ptsCounter = 0;
   private lastPartTargetS = 0.04;
@@ -571,6 +572,7 @@ export class CustomLlHlsLane implements MediaTransport {
       return;
     }
     this.resyncPending = true;
+    this.directResyncWake?.();
   }
 
   stop(): void {
@@ -686,9 +688,10 @@ export class CustomLlHlsLane implements MediaTransport {
     let nextEmitSeq = startSeq;
     let nextLaunchSeq = startSeq;
     // Decode video from the preceding keyframe so H.264 reference frames stay intact,
-    // but only start enqueueing audio within ~3 parts (~100 ms) of the live head so
-    // startup never traps 500-900 ms of stale audio in the AudioWorklet ring!
-    let audioStartSeq = initSeg?.video ? Math.max(startSeq, liveHeadSeq - 3) : startSeq;
+    // and only begin enqueueing audio once parts are within live-edge age (<= 260 ms behind
+    // server publish time, or >= liveHeadSeq - 2) so startup/resync NEVER traps stale audio!
+    let caughtUpAudio = !initSeg?.video;
+    let audioStartSeq = initSeg?.video ? Math.max(startSeq, liveHeadSeq - 2) : startSeq;
     let retries = 0;
     const maxRetries = this.cfg.maxRetries ?? 4;
 
@@ -760,10 +763,12 @@ export class CustomLlHlsLane implements MediaTransport {
       }
       nextEmitSeq = targetSeq;
       nextLaunchSeq = targetSeq;
-      audioStartSeq = initSeg?.video ? Math.max(targetSeq, headSeq - 3) : targetSeq;
+      caughtUpAudio = !initSeg?.video;
+      audioStartSeq = initSeg?.video ? Math.max(targetSeq, headSeq - 2) : targetSeq;
       return true;
     };
 
+    this.directResyncWake = cancelAll;
     try {
       fillWindow();
       while (!this.stopped && !signal.aborted && gen === this.loopGen) {
@@ -783,6 +788,12 @@ export class CustomLlHlsLane implements MediaTransport {
         const settled = await slot.promise;
         inflight.delete(seq);
         if (this.stopped || signal.aborted || gen !== this.loopGen) return;
+        if (this.resyncPending) {
+          this.resyncPending = false;
+          await reanchorFromPlaylist();
+          fillWindow();
+          continue;
+        }
 
         if ('err' in settled) {
           retries += 1;
@@ -840,7 +851,13 @@ export class CustomLlHlsLane implements MediaTransport {
           availMs !== null && Math.abs(tHeadersWall - availMs) < 60_000
             ? availMs
             : tHeadersWall;
-        this.emitMediaBytes(bytes, 0, pubMs, initSeg, seq < audioStartSeq);
+        if (!caughtUpAudio) {
+          const partAgeMs = availMs !== null ? tHeadersWall - availMs : 0;
+          if (seq >= audioStartSeq && partAgeMs <= 260) {
+            caughtUpAudio = true;
+          }
+        }
+        this.emitMediaBytes(bytes, 0, pubMs, initSeg, !caughtUpAudio);
         nextEmitSeq += 1;
         fillWindow();
 
@@ -870,6 +887,7 @@ export class CustomLlHlsLane implements MediaTransport {
         }
       }
     } finally {
+      if (this.directResyncWake === cancelAll) this.directResyncWake = null;
       cancelAll();
     }
   }

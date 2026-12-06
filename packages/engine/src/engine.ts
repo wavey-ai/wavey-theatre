@@ -410,12 +410,19 @@ export class WaveyPlayerEngine {
     this.startCacheDvrPacer();
   }
 
-  /** Exits timeshift, snaps back to the live edge, and restores live WebRTC UDP if dynamically switched to LL-HLS. */
+  /** Exits timeshift, snaps back to the live edge, resets inflated jitter cushion, and restores live UDP if needed. */
   async returnToLive(): Promise<void> {
     this.stopCacheDvrPacer();
     const wasServerDvr = this.dvrMode === 'server-hls';
     this.dvrMode = 'live';
     this.dvrBehindSec = 0;
+    this.peakGapMs = 0;
+    this.peakGapAt = Date.now();
+    this.lastCalmRelaxAt = Date.now();
+    this.connectStartedAt = Date.now();
+    const kind: TransportKind = this.loopbackTimer ? 'loopback' : (this.activeTransport?.kind ?? 'll-hls');
+    this.targetMs = this.recipeInitMs(kind);
+    this.pushRecipeToWorklet();
     this.resetPlayoutForSeek();
 
     if (this.dynamicHlsActive) {

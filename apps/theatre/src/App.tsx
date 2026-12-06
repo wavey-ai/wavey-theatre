@@ -65,14 +65,6 @@ type TheatreView = 'stage' | 'signal';
 type ReferenceCodec = 'opus-custom' | 'flac';
 type HlsDeliveryMode = 'parts' | 'tail-stream' | 'tail' | 'webtransport' | 'webrtc-raptorq';
 
-const HLS_DELIVERY_MODES: { id: HlsDeliveryMode; label: string; tip: string }[] = [
-  { id: 'parts', label: 'Stateless Blocking Parts', tip: 'Default: 8-wide pipelined blocking GET part<seq>.mp4 directly ahead of live edge (0 playlist reloads, 0.5 RTT, independent H3 streams)' },
-  { id: 'webtransport', label: 'WebTransport → WebRTC (RaptorQ)', tip: 'HTTP/3 QUIC Unreliable Datagrams with 0-RTT RaptorQ FEC and automatic WebRTC DataChannel fallback' },
-  { id: 'tail-stream', label: 'Stream Push (H2/H3)', tip: 'Single persistent HTTP/2+3 /live/tail-bundle-stream?parts=1 push (0.5 RTT)' },
-  { id: 'tail', label: 'Stateless /tail Batch', tip: 'Stateless Needletail /tail?after=N&parts=K batched fetches' },
-  { id: 'webrtc-raptorq', label: 'WebRTC UDP + RaptorQ', tip: 'Direct unreliable WebRTC DataChannel (ordered=false, maxRetransmits=0) with 0-RTT RaptorQ fountain FEC' },
-];
-
 const TRANSPORTS: { id: TransportPreference; label: string }[] = [
   { id: 'auto', label: 'Auto' },
   { id: 'webrtc-udp', label: 'WebRTC UDP' },
@@ -782,6 +774,26 @@ export function App() {
     }
   }
 
+  function handleCatchUpToLive() {
+    setError('');
+    latencyWindowRef.current = [];
+    setLatency4s(null);
+    if (nativeHls && isVideoProgramme) {
+      const video = nativeVideoRef.current;
+      if (!video) return;
+      const hls = hlsInstanceRef.current;
+      if (hls && typeof hls.liveSyncPosition === 'number' && Number.isFinite(hls.liveSyncPosition)) {
+        video.currentTime = hls.liveSyncPosition;
+      } else if (video.seekable && video.seekable.length > 0) {
+        const end = video.seekable.end(video.seekable.length - 1);
+        if (Number.isFinite(end)) video.currentTime = Math.max(0, end - 0.4);
+      }
+      void video.play().catch(() => undefined);
+      return;
+    }
+    void engineRef.current?.returnToLive();
+  }
+
   function handleStop() {
     teardownNativeVideo();
     engineRef.current?.stop();
@@ -873,6 +885,13 @@ export function App() {
   const dvrAvailable = dvr?.availableSec ?? 0;
   const dvrBehind = scrubPreviewBehind ?? dvr?.behindLiveSec ?? 0;
   const isTimeshifted = Boolean(dvr?.timeshifted) || dvrBehind >= 0.5;
+  const isBehindLive =
+    isTimeshifted ||
+    (isActive &&
+      !nativeHls &&
+      telemetry !== null &&
+      telemetry.latencyMs !== null &&
+      telemetry.latencyMs > Math.max(1200, telemetry.targetMs + 600));
 
   function commitScrub(sliderVal: number) {
     const rawBehind = Math.max(0, dvrMax - sliderVal);
@@ -972,17 +991,39 @@ export function App() {
                 : `${isVideoProgramme && transport === 'auto' ? 'LL-HLS' : activeTransportTag} · ${displayCodecLabel} · 48 kHz`}
           </span>
           {isVideoProgramme && (
-            <div className="buffer-switch" role="group" aria-label="Video player engine">
+            <div className="buffer-switch" role="group" aria-label="Video delivery transport">
               <button
                 type="button"
-                className={!nativeHls ? 'active' : ''}
-                aria-pressed={!nativeHls}
+                className={!nativeHls && hlsMode === 'parts' ? 'active' : ''}
+                aria-pressed={!nativeHls && hlsMode === 'parts'}
                 onClick={() => {
-                  if (nativeHls) switchToWebCodecs(undefined, isActive);
+                  if (nativeHls || hlsMode !== 'parts') switchToWebCodecs('parts', isActive || nativeHls);
                 }}
-                title="Wavey Custom ultra-low-latency LL-HLS player"
+                title="Default: 8-wide pipelined blocking GET part<seq>.mp4 (0 playlist reloads, 0.5 RTT, independent H3 streams)"
               >
-                Custom
+                Blocking Parts
+              </button>
+              <button
+                type="button"
+                className={!nativeHls && (hlsMode === 'webtransport' || hlsMode === 'webrtc-raptorq') ? 'active' : ''}
+                aria-pressed={!nativeHls && (hlsMode === 'webtransport' || hlsMode === 'webrtc-raptorq')}
+                onClick={() => {
+                  if (nativeHls || hlsMode !== 'webtransport') switchToWebCodecs('webtransport', isActive || nativeHls);
+                }}
+                title="HTTP/3 WebTransport QUIC Unreliable Datagrams + RaptorQ FEC (auto-falls back to WebRTC DataChannel)"
+              >
+                WebTransport
+              </button>
+              <button
+                type="button"
+                className={!nativeHls && hlsMode === 'tail-stream' ? 'active' : ''}
+                aria-pressed={!nativeHls && hlsMode === 'tail-stream'}
+                onClick={() => {
+                  if (nativeHls || hlsMode !== 'tail-stream') switchToWebCodecs('tail-stream', isActive || nativeHls);
+                }}
+                title="Single persistent HTTP/2+3 /live/tail-bundle-stream?parts=1 push"
+              >
+                Push
               </button>
               <button
                 type="button"
@@ -1108,12 +1149,18 @@ export function App() {
               </button>
 
               <button
-                className={`live-dot-btn ${isActive && !isTimeshifted ? 'on' : ''} ${isTimeshifted ? 'behind' : ''}`}
-                onClick={() => (isActive ? void engineRef.current?.returnToLive() : handlePrimaryPlayToggle())}
-                title={isTimeshifted ? 'Return to live edge' : isActive ? 'Snap to live edge' : 'Play'}
+                className={`live-dot-btn ${isActive && !isBehindLive ? 'on' : ''} ${isBehindLive ? 'behind' : ''}`}
+                onClick={() => (isActive ? handleCatchUpToLive() : handlePrimaryPlayToggle())}
+                title={isBehindLive ? 'Catch up to live edge' : isActive ? 'Snap to live edge' : 'Play'}
               >
                 <span className="live-dot" />
-                <span>{state === 'connecting' || state === 'buffering' ? state : 'LIVE'}</span>
+                <span>
+                  {state === 'connecting' || state === 'buffering'
+                    ? state
+                    : isBehindLive
+                      ? 'Catch up'
+                      : 'LIVE'}
+                </span>
               </button>
 
               <div className="vol-wrap">
@@ -1411,33 +1458,6 @@ export function App() {
                   </div>
                 )}
 
-                {isVideoProgramme && (
-                  <div style={{ marginBottom: 12 }}>
-                    <div className="ops-label" style={{ marginBottom: 6 }}>
-                      LL-HLS Delivery Mode (HTTP/2 &amp; HTTP/3 QUIC)
-                    </div>
-                    <div className="ops-tabs" style={{ marginBottom: 0 }}>
-                      {HLS_DELIVERY_MODES.map((m) => (
-                        <button
-                          key={m.id}
-                          className={`ops-tab ${!nativeHls && hlsMode === m.id ? 'active' : ''}`}
-                          title={m.tip}
-                          onClick={() => switchToWebCodecs(m.id, isActive || nativeHls)}
-                        >
-                          {m.label}
-                        </button>
-                      ))}
-                      <button
-                        className={`ops-tab ${nativeHls ? 'active' : ''}`}
-                        title="Browser native <video> HLS playback (AVFoundation on Safari, hls.js MSE on Chrome/Firefox)"
-                        onClick={() => switchToNativeHls()}
-                      >
-                        Native (&lt;video&gt;)
-                      </button>
-                    </div>
-                  </div>
-                )}
-
                 {isCustomProgramme && (
                   <div className="ops-chain" style={{ marginTop: 0, marginBottom: 12 }}>
                     <span>{isVideoProgramme ? 'Video Stream' : 'Audio Stream'}</span>
@@ -1507,8 +1527,8 @@ export function App() {
                       <button className="btn-ghost" onClick={handleStop}>
                         Stop
                       </button>
-                      <button className="btn-ghost" onClick={() => engineRef.current?.resync()}>
-                        Jump to Live Edge
+                      <button className="btn-ghost" onClick={handleCatchUpToLive}>
+                        Catch Up to Live
                       </button>
                     </>
                   )}

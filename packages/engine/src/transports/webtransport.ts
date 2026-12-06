@@ -293,6 +293,12 @@ export class WebTransportLane implements MediaTransport {
     this.cfg.sink.onFailure({ kind: 'unavailable', message, recoverable: false });
   }
 
+  resync(): void {
+    if (this.stopped) return;
+    this.wrqReceiver.resync();
+    this.lastArrival = undefined;
+  }
+
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
