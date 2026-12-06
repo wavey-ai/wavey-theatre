@@ -430,14 +430,37 @@ export class CustomLlHlsLane implements MediaTransport {
       this.tailSeq = seqNum !== null ? (playlist.mapUri && seqNum > 0 ? seqNum - 1 : seqNum) : null;
       void this.tailLoop(playlist.partTargetS, gen, signal, playlistUrl, this.initSegment);
     } else {
-      // Start at the latest independent (keyframe) part near the live edge for instant join!
+      // If the server exposes sequential blocking part URLs (e.g. part97240.mp4?t=...)
+      // with RFC 8216bis blocking support, pipeline blocking GET part<seq>.mp4 directly
+      // ahead of the live edge with ZERO per-part playlist reloads (0.5 RTT one-way delivery,
+      // independent HTTP/3 QUIC streams per part, 100% stateless)!
       let startIdx = Math.max(0, parts.length - 2);
-      for (let i = parts.length - 1; i >= Math.max(0, parts.length - 8); i--) {
+      const lookback = playlist.mapUri ? 30 : 8;
+      for (let i = parts.length - 1; i >= Math.max(0, parts.length - lookback); i--) {
         if (parts[i]!.independent) {
           startIdx = i;
           break;
         }
       }
+      const anchor = parts[startIdx];
+      const seqMatch = anchor?.uri.match(/^(.*part)(\d+)(\.[a-z0-9]+.*)$/i);
+      if (seqMatch && (playlist.canBlockReload || playlist.preloadHint)) {
+        const startSeq = Number(seqMatch[2]);
+        const prefix = seqMatch[1]!;
+        const suffix = seqMatch[3]!;
+        void this.directBlockingPartsLoop(
+          prefix,
+          suffix,
+          startSeq,
+          playlist.partTargetS,
+          gen,
+          signal,
+          playlistUrl,
+          this.initSegment,
+        );
+        return;
+      }
+
       const initialBatch = parts.slice(startIdx);
       if (initialBatch.length > 0) {
         this.cursor = { msn: initialBatch[0]!.msn, part: initialBatch[0]!.part };
@@ -632,6 +655,210 @@ export class CustomLlHlsLane implements MediaTransport {
         }
         await sleepMs(Math.min(400, 50 * retries), signal).catch(() => undefined);
       }
+    }
+  }
+
+  /**
+   * True stateless zero-playlist-reload blocking LL-HLS:
+   * Pipelines WINDOW concurrent blocking `GET part<seq>.mp4` requests directly ahead of the live edge.
+   * Each request parks in the edge's exact-part waiter and starts streaming bytes the instant the
+   * part commits (0.5 RTT one-way, zero playlist RTT, independent HTTP/3 streams per part).
+   */
+  private async directBlockingPartsLoop(
+    uriPrefix: string,
+    uriSuffix: string,
+    startSeq: number,
+    partTargetS: number,
+    gen: number,
+    signal: AbortSignal,
+    playlistUrl: string,
+    pinnedInit: ParsedInitSegment | undefined,
+  ): Promise<void> {
+    const WINDOW = 8;
+    let prefix = uriPrefix;
+    let suffix = uriSuffix;
+    let initSeg = pinnedInit;
+    let nextEmitSeq = startSeq;
+    let nextLaunchSeq = startSeq;
+    let retries = 0;
+    const maxRetries = this.cfg.maxRetries ?? 4;
+
+    type Slot = {
+      ctrl: AbortController;
+      promise: Promise<{ res: Response; tHeadersWall: number; tHeadersPerf: number } | { err: unknown }>;
+    };
+    const inflight = new Map<number, Slot>();
+
+    const cancelAll = () => {
+      for (const slot of inflight.values()) {
+        slot.ctrl.abort();
+      }
+      inflight.clear();
+    };
+
+    const launch = (seq: number) => {
+      if (inflight.has(seq) || this.stopped || signal.aborted || gen !== this.loopGen) return;
+      const ctrl = new AbortController();
+      const onAbort = () => ctrl.abort();
+      if (signal.aborted) ctrl.abort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+      const partUrl = resolvePartUrl(playlistUrl, `${prefix}${seq}${suffix}`);
+      const promise = this.fetchFn(partUrl, { signal: ctrl.signal })
+        .then((res) => ({ res, tHeadersWall: Date.now(), tHeadersPerf: this.now() }))
+        .catch((err: unknown) => ({ err }))
+        .finally(() => {
+          signal.removeEventListener('abort', onAbort);
+        });
+      inflight.set(seq, { ctrl, promise });
+    };
+
+    const fillWindow = () => {
+      while (nextLaunchSeq < nextEmitSeq + WINDOW) {
+        launch(nextLaunchSeq);
+        nextLaunchSeq += 1;
+      }
+    };
+
+    const reanchorFromPlaylist = async (): Promise<boolean> => {
+      cancelAll();
+      const pl = await this.fetchPlaylist(playlistUrl, signal);
+      if (this.stopped || signal.aborted || gen !== this.loopGen) return false;
+      this.reportServerDvrWindow(pl);
+      if (pl.mapUri) {
+        await this.ensureInitSegment(pl.mapUri, signal);
+        initSeg = this.initSegment;
+      }
+      if (pl.parts.length === 0) return false;
+      let idx = pl.parts.length - 1;
+      for (let i = pl.parts.length - 1; i >= Math.max(0, pl.parts.length - 20); i--) {
+        if (pl.parts[i]!.independent) {
+          idx = i;
+          break;
+        }
+      }
+      const m = pl.parts[idx]!.uri.match(/^(.*part)(\d+)(\.[a-z0-9]+.*)$/i);
+      if (!m) return false;
+      prefix = m[1]!;
+      suffix = m[3]!;
+      const targetSeq = Number(m[2]);
+      if (targetSeq > nextEmitSeq) {
+        this.cfg.sink.onResync?.({
+          parts: targetSeq - nextEmitSeq,
+          ms: Math.round((targetSeq - nextEmitSeq) * (pl.partTargetS || partTargetS) * 1000),
+        });
+      }
+      nextEmitSeq = targetSeq;
+      nextLaunchSeq = targetSeq;
+      return true;
+    };
+
+    try {
+      fillWindow();
+      while (!this.stopped && !signal.aborted && gen === this.loopGen) {
+        if (this.resyncPending) {
+          this.resyncPending = false;
+          await reanchorFromPlaylist();
+          fillWindow();
+          continue;
+        }
+        fillWindow();
+        const seq = nextEmitSeq;
+        const slot = inflight.get(seq);
+        if (!slot) {
+          launch(seq);
+          continue;
+        }
+        const settled = await slot.promise;
+        inflight.delete(seq);
+        if (this.stopped || signal.aborted || gen !== this.loopGen) return;
+
+        if ('err' in settled) {
+          retries += 1;
+          if (retries > maxRetries) {
+            this.stop();
+            this.cfg.sink.onFailure({
+              kind: 'network',
+              message: `Blocking LL-HLS part ${seq} failed: ${settled.err instanceof Error ? settled.err.message : String(settled.err)}`,
+              recoverable: false,
+            });
+            return;
+          }
+          await sleepMs(Math.min(300, 40 * retries), signal).catch(() => undefined);
+          await reanchorFromPlaylist().catch(() => undefined);
+          fillWindow();
+          continue;
+        }
+
+        const { res, tHeadersWall, tHeadersPerf } = settled;
+        if (res.status === 410 || res.status === 429) {
+          this.handleEdgeControlStatus(res);
+          return;
+        }
+        if (res.status === 404 || res.status === 503) {
+          // Sequence fell behind ring or session restarted: re-anchor cleanly from playlist once.
+          retries += 1;
+          if (retries > maxRetries) {
+            this.stop();
+            this.cfg.sink.onFailure({
+              kind: 'network',
+              message: `Blocking LL-HLS part ${seq} HTTP ${res.status}`,
+              recoverable: false,
+            });
+            return;
+          }
+          await sleepMs(Math.min(200, 30 * retries), signal).catch(() => undefined);
+          await reanchorFromPlaylist().catch(() => undefined);
+          fillWindow();
+          continue;
+        }
+        if (!res.ok) {
+          nextEmitSeq += 1;
+          this.cfg.sink.onLoss(1);
+          fillWindow();
+          continue;
+        }
+
+        retries = 0;
+        const availUs = res.headers.get('x-needletail-cache-available-unix-us');
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (this.stopped || signal.aborted || gen !== this.loopGen) return;
+        const bodyMs = Math.max(1, this.now() - tHeadersPerf);
+        const availMs = availUs !== null && Number.isFinite(Number(availUs)) ? Number(availUs) / 1000 : null;
+        const pubMs =
+          availMs !== null && Math.abs(tHeadersWall - availMs) < 60_000
+            ? availMs
+            : tHeadersWall;
+        this.emitMediaBytes(bytes, 0, pubMs, initSeg);
+        nextEmitSeq += 1;
+        fillWindow();
+
+        if (this.abr && bytes.byteLength > 0 && bodyMs >= 4) {
+          const prevBw = this.abr.currentVariant?.bandwidth ?? 0;
+          const decision = this.abr.observe(bytes.byteLength, bodyMs);
+          if (decision?.switched) {
+            cancelAll();
+            const nextLoop = this.resetLoopAbort();
+            const nextUrl = resolvePartUrl(this.masterUrl, decision.variant.uri);
+            this.mediaPlaylistUrl = nextUrl;
+            this.initSegment = undefined;
+            this.loadedMapUrl = '';
+            this.emitAbrState();
+            this.cfg.sink.onAbrSwitch?.({
+              fromBandwidth: prevBw,
+              toBandwidth: decision.variant.bandwidth,
+              estimatedBps: decision.estimatedBps,
+              reason: decision.reason,
+            });
+            const nextPl = await this.fetchPlaylist(nextUrl, nextLoop.signal);
+            if (!this.stopped && nextLoop.gen === this.loopGen) {
+              await this.startLiveFromPlaylist(nextPl, nextLoop);
+            }
+            return;
+          }
+        }
+      }
+    } finally {
+      cancelAll();
     }
   }
 

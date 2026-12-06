@@ -3,6 +3,7 @@ export * from './abr';
 export * from './aep1';
 export * from './soundkit-v2';
 export * from './vep1';
+export * from './wrq1';
 export * from './fmp4';
 export * from './transports/transport';
 export * from './transports/webtransport';

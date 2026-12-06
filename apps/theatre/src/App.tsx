@@ -8,6 +8,7 @@ import {
   type FlacWasmModule,
   type OpusWasmModule,
   type PlayerState,
+  type RaptorQWasmModule,
   type SignalPathTelemetry,
   type TransportPreference,
 } from '@wavey/player-engine';
@@ -62,12 +63,13 @@ interface WaveyPlayBootstrap {
 
 type TheatreView = 'stage' | 'signal';
 type ReferenceCodec = 'opus-custom' | 'flac';
-type HlsDeliveryMode = 'tail-stream' | 'parts' | 'tail';
+type HlsDeliveryMode = 'tail-stream' | 'parts' | 'tail' | 'webrtc-raptorq';
 
 const HLS_DELIVERY_MODES: { id: HlsDeliveryMode; label: string; tip: string }[] = [
-  { id: 'tail-stream', label: 'Stream Push (H2/H3)', tip: 'Single persistent HTTP/2+3 /live/tail-bundle-stream?parts=1 push (lowest latency, 0ms batching wait)' },
-  { id: 'parts', label: 'Stateless Blocking LL-HLS', tip: 'Pure RFC 8216bis stateless blocking playlist reload + 6-wide concurrent part fetches (no HoL blocking on H3)' },
+  { id: 'tail-stream', label: 'Stream Push (H2/H3)', tip: 'Single persistent HTTP/2+3 /live/tail-bundle-stream?parts=1 push (0.5 RTT)' },
+  { id: 'parts', label: 'Stateless Blocking Parts', tip: '8-wide pipelined blocking GET part<seq>.mp4 directly ahead of live edge (0 playlist reloads, 0.5 RTT, independent H3 streams)' },
   { id: 'tail', label: 'Stateless /tail Batch', tip: 'Stateless Needletail /tail?after=N&parts=K batched fetches' },
+  { id: 'webrtc-raptorq', label: 'WebRTC UDP + RaptorQ', tip: 'Unreliable WebRTC DataChannel (ordered=false, maxRetransmits=0) with 0-RTT RaptorQ fountain FEC and deadline expiry' },
 ];
 
 const TRANSPORTS: { id: TransportPreference; label: string }[] = [
@@ -98,6 +100,26 @@ const DEFAULT_GLOBAL_EDGES: MeshEdgeInfo[] = [
 
 let opusWasmPromise: Promise<OpusWasmModule> | null = null;
 let flacWasmPromise: Promise<FlacWasmModule> | null = null;
+let raptorqWasmPromise: Promise<RaptorQWasmModule> | null = null;
+
+async function loadRaptorQWasm(): Promise<RaptorQWasmModule> {
+  if (raptorqWasmPromise) return raptorqWasmPromise;
+  raptorqWasmPromise = (async () => {
+    const base = window.location.pathname.startsWith('/play') ? '/play/raptorq-wasm' : '/raptorq-wasm';
+    const mod = (await import(/* @vite-ignore */ `${base}/raptorq_wasm.js`)) as {
+      default: (input?: string | URL) => Promise<unknown>;
+      WasmRaptorQObjectDecoder: RaptorQWasmModule['WasmRaptorQObjectDecoder'];
+    };
+    await mod.default(`${base}/raptorq_wasm_bg.wasm`);
+    return { WasmRaptorQObjectDecoder: mod.WasmRaptorQObjectDecoder };
+  })();
+  try {
+    return await raptorqWasmPromise;
+  } catch (err) {
+    raptorqWasmPromise = null;
+    throw err;
+  }
+}
 
 async function loadSoundKitOpusWasm(): Promise<OpusWasmModule> {
   if (opusWasmPromise) return opusWasmPromise;
@@ -200,8 +222,12 @@ export function App() {
   const [view, setView] = useState<TheatreView>(initialParams.get('view') === 'signal' ? 'signal' : 'stage');
   const initialHls = initialParams.get('hls');
   const [hlsMode, setHlsMode] = useState<HlsDeliveryMode>(
-    initialHls === 'parts' || initialHls === 'tail' || initialHls === 'tail-stream' ? initialHls : 'tail-stream',
+    initialHls === 'parts' || initialHls === 'tail' || initialHls === 'tail-stream' || initialHls === 'webrtc-raptorq'
+      ? initialHls
+      : 'tail-stream',
   );
+  const initialLossPct = Number(initialParams.get('loss') ?? '0') || 0;
+  const initialWrqDeadline = Number(initialParams.get('deadline') ?? '80') || 80;
   const [nativeHls, setNativeHls] = useState<boolean>(initialParams.get('player') === 'native' || initialHls === 'native');
   const [nativeHlsUrl, setNativeHlsUrl] = useState<string>('');
   const [nativeEngineKind, setNativeEngineKind] = useState<'safari' | 'hlsjs' | null>(null);
@@ -647,8 +673,27 @@ export function App() {
         setState('playing');
         return;
       }
-      if (activeTransport === 'll-hls' || (isVideoStream && activeTransport === 'auto')) {
+      if (activeHlsMode === 'webrtc-raptorq' && isVideoStream) {
+        const raptorqWasm = await loadRaptorQWasm().catch(() => undefined);
+        await engineRef.current.connectDirectWebRtcUdp(
+          `${edgeOrigin}/rtc/${encodeURIComponent(targetStream)}${tQuery}`,
+          {
+            fallbackHlsUrl: hlsPlaylistUrl,
+            ...(ticket.trim() ? { edgeTicket: ticket.trim() } : {}),
+            codec,
+            sampleRate: 48_000,
+            channels: 2,
+            frameUs,
+            ...(raptorqWasm ? { raptorqWasm } : {}),
+            wrqDeadlineMs: initialWrqDeadline,
+            ...(initialLossPct > 0 ? { wrqSyntheticLossPct: initialLossPct } : {}),
+            ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region, ...(typeof targetEdge.rttMs === 'number' ? { edgeRttMs: targetEdge.rttMs } : {}) } : {}),
+            canvas: videoCanvasRef.current,
+          },
+        );
+      } else if (activeTransport === 'll-hls' || (isVideoStream && activeTransport === 'auto')) {
         const videoInitialParts = Math.max(4, Math.min(8, Math.ceil(((targetEdge?.rttMs ?? 45) * 1.4) / 33)));
+        const llHlsMode = activeHlsMode === 'webrtc-raptorq' ? 'tail-stream' : activeHlsMode;
         await engineRef.current.connectDirectLlHls(
           hlsPlaylistUrl,
           {
@@ -656,7 +701,7 @@ export function App() {
             sampleRate: 48_000,
             channels: 2,
             frameUs,
-            mode: isVideoStream ? activeHlsMode : 'tail',
+            mode: isVideoStream ? llHlsMode : 'tail',
             tailParts: isVideoStream ? videoInitialParts : frameUs <= 2_500 ? 45 : Math.max(2, Math.round(50_000 / frameUs)),
             ...(isVideoStream ? { abr: { defaultManual: 'highest' as const } } : {}),
             ...(opusWasm ? { opusWasm } : {}),

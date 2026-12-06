@@ -19,6 +19,7 @@ import { CustomLlHlsLane } from './transports/ll-hls';
 import type { EncodedAudioUnit, MediaTransport, TransportFailure } from './transports/transport';
 import { WebRtcUdpLane } from './transports/webrtc-udp';
 import { WebTransportLane } from './transports/webtransport';
+import type { RaptorQWasmModule } from './wrq1';
 import { WaveyVideoPlayer, type EncodedVideoUnit } from './video/video-player';
 import type {
   AbrTelemetry,
@@ -630,6 +631,9 @@ export class WaveyPlayerEngine {
       abr?: AbrConfig;
       opusWasm?: OpusWasmModule;
       flacWasm?: FlacWasmModule;
+      raptorqWasm?: RaptorQWasmModule;
+      wrqDeadlineMs?: number;
+      wrqSyntheticLossPct?: number;
       fetchImpl?: typeof fetch;
       canvas?: HTMLCanvasElement | null;
       edgeNode?: string;
@@ -688,6 +692,9 @@ export class WaveyPlayerEngine {
       frameUs?: number;
       opusWasm?: OpusWasmModule;
       flacWasm?: FlacWasmModule;
+      raptorqWasm?: RaptorQWasmModule;
+      wrqDeadlineMs?: number;
+      wrqSyntheticLossPct?: number;
       fetchImpl?: typeof fetch;
       RTCPeerConnectionCtor?: typeof RTCPeerConnection;
       canvas?: HTMLCanvasElement | null;
@@ -743,6 +750,9 @@ export class WaveyPlayerEngine {
       url: whepUrl,
       ...(opts.edgeTicket ? { edgeTicket: opts.edgeTicket } : {}),
       ...(opts.aep1SessionId ? { aep1SessionId: opts.aep1SessionId } : {}),
+      ...(opts.raptorqWasm ? { raptorqWasm: opts.raptorqWasm } : {}),
+      ...(opts.wrqDeadlineMs !== undefined ? { wrqDeadlineMs: opts.wrqDeadlineMs } : {}),
+      ...(opts.wrqSyntheticLossPct !== undefined ? { wrqSyntheticLossPct: opts.wrqSyntheticLossPct } : {}),
       ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
       ...(opts.RTCPeerConnectionCtor ? { RTCPeerConnectionCtor: opts.RTCPeerConnectionCtor } : {}),
       sink: this.makeDirectSink(),

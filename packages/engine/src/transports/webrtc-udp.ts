@@ -2,7 +2,8 @@
 // Delivers raw Needletail AEP1/RQD2 datagrams over DTLS/SCTP/ICE UDP with zero
 // head-of-line blocking — works in Safari, Firefox, and Chromium when WebTransport is unavailable.
 
-import { Aep1Reassembler, subscriptionMessage, type FecDecoder } from '../aep1';
+import { Aep1Reassembler, AudioSampleFormat, subscriptionMessage, type FecDecoder } from '../aep1';
+import { demuxFmp4Fragments, parseInitSegment, type ParsedInitSegment } from '../fmp4';
 import {
   isFrameHeaderV2,
   isRawFlacFrame,
@@ -11,7 +12,9 @@ import {
   splitRawFlacFrames,
 } from '../soundkit-v2';
 import { isVep1Datagram, Vep1Reassembler } from '../vep1';
+import { isWrq1Datagram, Wrq1Receiver, type RaptorQWasmModule, type Wrq1CompletedObject } from '../wrq1';
 import { payloadKindToCodec, type EncodedAudioUnit, type MediaTransport, type TransportSink } from './transport';
+import type { EncodedVideoUnit } from '../video/video-player';
 
 export interface WebRtcUdpConfig {
   /** WHEP-compatible SDP signaling URL (`POST` offer SDP -> `201`/`200` answer SDP). */
@@ -21,6 +24,9 @@ export interface WebRtcUdpConfig {
   aep1SessionId?: string;
   edgeTicket?: string;
   fec?: FecDecoder;
+  raptorqWasm?: RaptorQWasmModule;
+  wrqDeadlineMs?: number;
+  wrqSyntheticLossPct?: number;
   sink: TransportSink;
   RTCPeerConnectionCtor?: typeof RTCPeerConnection;
   fetchImpl?: typeof fetch;
@@ -35,6 +41,8 @@ export class WebRtcUdpLane implements MediaTransport {
   private readonly cfg: WebRtcUdpConfig;
   private readonly reassembler: Aep1Reassembler;
   private readonly videoReassembler = new Vep1Reassembler();
+  private readonly wrqReceiver: Wrq1Receiver;
+  private wrqInitSegment: ParsedInitSegment | undefined;
   private readonly now: () => number;
   private pc: RTCPeerConnection | undefined;
   private dc: RTCDataChannel | undefined;
@@ -53,6 +61,12 @@ export class WebRtcUdpLane implements MediaTransport {
     this.reassembler = new Aep1Reassembler({
       ...(cfg.aep1SessionId ? { sessionId: cfg.aep1SessionId } : {}),
       ...(cfg.fec ? { fec: cfg.fec } : {}),
+    });
+    this.wrqReceiver = new Wrq1Receiver({
+      ...(cfg.raptorqWasm ? { raptorqWasm: cfg.raptorqWasm } : {}),
+      ...(cfg.wrqDeadlineMs !== undefined ? { deadlineMs: cfg.wrqDeadlineMs } : {}),
+      ...(cfg.wrqSyntheticLossPct !== undefined ? { syntheticLossPct: cfg.wrqSyntheticLossPct } : {}),
+      now: this.now,
     });
   }
 
@@ -138,6 +152,7 @@ export class WebRtcUdpLane implements MediaTransport {
       }, 400),
       setInterval(() => {
         this.drainWsk2Reorder(true);
+        this.flushWrqObjects(this.wrqReceiver.drain());
       }, 6),
       setInterval(() => {
         const idle = this.now() - this.lastDatagramAt;
@@ -170,6 +185,13 @@ export class WebRtcUdpLane implements MediaTransport {
     }
 
     this.lastDatagramAt = this.now();
+
+    // WRQ1 RaptorQ fountain-coded fMP4 video/audio datagrams over unreliable WebRTC DataChannel
+    if (isWrq1Datagram(bytes)) {
+      this.gotMedia = true;
+      this.flushWrqObjects(this.wrqReceiver.push(bytes));
+      return;
+    }
 
     // Live Needletail RelaySession -> WebRTC UDP WSK2 datagrams (Opus 1 ms FrameHeaderV2 or raw FLAC)
     const wsk2 = parseWsk2Datagram(bytes);
@@ -291,6 +313,82 @@ export class WebRtcUdpLane implements MediaTransport {
     });
   }
 
+  private flushWrqObjects(drained: { objects: Wrq1CompletedObject[]; expired: number }): void {
+    if (this.stopped) return;
+    if (drained.expired > 0) {
+      this.cfg.sink.onLoss(drained.expired);
+    }
+    for (const obj of drained.objects) {
+      if (obj.kind === 1) {
+        try {
+          this.wrqInitSegment = parseInitSegment(obj.payload);
+        } catch {
+          // ignore malformed init
+        }
+        continue;
+      }
+      if (!this.wrqInitSegment) continue;
+      const t = this.now();
+      if (this.lastArrival !== undefined) this.cfg.sink.onArrivalGap(t - this.lastArrival);
+      this.lastArrival = t;
+
+      const samples = demuxFmp4Fragments(obj.payload, this.wrqInitSegment);
+      const vTrack = this.wrqInitSegment.video;
+      const aTrack = this.wrqInitSegment.audio;
+      const videoUnits: EncodedVideoUnit[] = [];
+      const audioUnits: EncodedAudioUnit[] = [];
+
+      for (const s of samples) {
+        if (vTrack && s.trackId === vTrack.trackId) {
+          videoUnits.push({
+            codec: vTrack.codec,
+            isKeyframe: s.isKeyframe,
+            ptsUs: Math.round((s.pts * 1_000_000) / vTrack.timescale),
+            durationUs: Math.round((s.duration * 1_000_000) / vTrack.timescale),
+            width: vTrack.width,
+            height: vTrack.height,
+            ...(vTrack.description ? { description: vTrack.description } : {}),
+            data: s.data,
+          });
+        } else if (aTrack && s.trackId === aTrack.trackId) {
+          const frames =
+            aTrack.codec === 'pcm'
+              ? Math.floor(
+                  s.data.byteLength /
+                    (aTrack.channels *
+                      (aTrack.pcmFormat === AudioSampleFormat.S16Le
+                        ? 2
+                        : aTrack.pcmFormat === AudioSampleFormat.S32Le
+                          ? 4
+                          : 3)),
+                )
+              : Math.max(1, Math.round((s.duration * aTrack.sampleRate) / aTrack.timescale));
+          audioUnits.push({
+            codec: aTrack.codec,
+            data: s.data,
+            sampleRate: aTrack.sampleRate,
+            channels: aTrack.channels,
+            frames,
+            ...(aTrack.pcmFormat !== undefined ? { pcmFormat: aTrack.pcmFormat } : {}),
+            ptsSamples: Math.round((s.pts * aTrack.sampleRate) / aTrack.timescale),
+            publishedMs: obj.pubMs,
+            repaired: obj.repaired,
+          });
+        }
+      }
+
+      if (videoUnits.length > 0) {
+        this.cfg.sink.onVideoUnits?.(videoUnits, { bytes: obj.wireBytes });
+      }
+      if (audioUnits.length > 0) {
+        this.cfg.sink.onUnits(audioUnits, {
+          bytes: obj.wireBytes,
+          raptorqRepairs: this.wrqReceiver.stats.repairedObjects,
+        });
+      }
+    }
+  }
+
   private drainWsk2Reorder(allowTimeoutSkip: boolean): void {
     if (this.stopped || this.wsk2NextSeq === null || this.wsk2Reorder.size === 0) return;
 
@@ -346,6 +444,7 @@ export class WebRtcUdpLane implements MediaTransport {
     this.stopped = true;
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
+    this.wrqReceiver.dispose();
     try {
       this.dc?.close();
     } catch {
