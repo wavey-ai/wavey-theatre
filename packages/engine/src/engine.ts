@@ -177,6 +177,7 @@ export class WaveyPlayerEngine {
   private measuredEdgeRttMs = 0;
   private lastCalmRelaxAt = Date.now();
   private lastUnderrunAt = 0;
+  private connectStartedAt = 0;
   private lastUnderruns = 0;
   private pushBatchCh: Float32Array[][] = [];
   private pushBatchFrames = 0;
@@ -643,6 +644,7 @@ export class WaveyPlayerEngine {
     } = {},
   ): Promise<void> {
     this.stop();
+    this.connectStartedAt = Date.now();
     if (opts.edgeRttMs !== undefined) this.measuredEdgeRttMs = Math.max(0, Math.min(1500, Math.round(opts.edgeRttMs)));
     if (opts.canvas !== undefined) this.videoCanvas = opts.canvas;
     this.setState('connecting');
@@ -679,6 +681,106 @@ export class WaveyPlayerEngine {
     this.setState('playing');
   }
 
+  /**
+   * Direct connection to a WebTransport HTTP/3 Unreliable Datagram endpoint (`WRQ1` / `AEP1`),
+   * with optional automatic fallback to WebRTC Unreliable DataChannel (`fallbackRtcUrl`).
+   */
+  async connectDirectWebTransport(
+    wtUrl: string,
+    opts: {
+      fallbackRtcUrl?: string;
+      fallbackHlsUrl?: string;
+      certHashes?: string[];
+      edgeTicket?: string;
+      aep1SessionId?: string;
+      codec?: CodecKind;
+      sampleRate?: number;
+      channels?: 1 | 2;
+      frameUs?: number;
+      opusWasm?: OpusWasmModule;
+      flacWasm?: FlacWasmModule;
+      raptorqWasm?: RaptorQWasmModule;
+      wrqDeadlineMs?: number;
+      wrqSyntheticLossPct?: number;
+      fetchImpl?: typeof fetch;
+      WebTransportCtor?: typeof WebTransport;
+      RTCPeerConnectionCtor?: typeof RTCPeerConnection;
+      canvas?: HTMLCanvasElement | null;
+      edgeNode?: string;
+      edgeRegion?: string;
+      edgeSite?: string;
+      edgeRttMs?: number;
+    } = {},
+  ): Promise<void> {
+    this.stop();
+    this.connectStartedAt = Date.now();
+    if (opts.edgeRttMs !== undefined) this.measuredEdgeRttMs = Math.max(0, Math.min(1500, Math.round(opts.edgeRttMs)));
+    if (opts.canvas !== undefined) this.videoCanvas = opts.canvas;
+    this.setState('connecting');
+    this.currentCodec = opts.codec ?? 'pcm';
+    this.currentSampleRate = opts.sampleRate ?? 48_000;
+    this.currentChannels = opts.channels ?? 2;
+    this.currentFrameUs = opts.frameUs ?? 20_000;
+    this.targetMs = this.recipeInitMs('webtransport');
+    this.activeEdge = {
+      node: opts.edgeNode ?? new URL(wtUrl).host,
+      region: opts.edgeRegion ?? 'direct',
+      site: opts.edgeSite ?? 'WebTransport Direct',
+      distance_km: 0,
+      load: 0,
+      lanes: {
+        wt: { url: wtUrl },
+        ...(opts.fallbackRtcUrl ? { rtc: { url: opts.fallbackRtcUrl } } : {}),
+        ...(opts.fallbackHlsUrl ? { hls: { url: opts.fallbackHlsUrl } } : {}),
+      },
+    };
+
+    await this.setupAudioPipeline(opts.opusWasm, opts.flacWasm);
+    this.ensureVideoPlayer();
+    const lane = new WebTransportLane({
+      url: wtUrl,
+      ...(opts.certHashes ? { certHashes: opts.certHashes } : {}),
+      ...(opts.edgeTicket ? { edgeTicket: opts.edgeTicket } : {}),
+      ...(opts.aep1SessionId ? { aep1SessionId: opts.aep1SessionId } : {}),
+      ...(opts.raptorqWasm ? { raptorqWasm: opts.raptorqWasm } : {}),
+      ...(opts.wrqDeadlineMs !== undefined ? { wrqDeadlineMs: opts.wrqDeadlineMs } : {}),
+      ...(opts.wrqSyntheticLossPct !== undefined ? { wrqSyntheticLossPct: opts.wrqSyntheticLossPct } : {}),
+      ...(opts.WebTransportCtor ? { WebTransportCtor: opts.WebTransportCtor } : {}),
+      sink: this.makeDirectSink(),
+    });
+    this.activeTransport = lane;
+    try {
+      await lane.start();
+      this.setState('playing');
+    } catch (wtErr) {
+      if (opts.fallbackRtcUrl) {
+        await this.connectDirectWebRtcUdp(opts.fallbackRtcUrl, {
+          ...(opts.fallbackHlsUrl ? { fallbackHlsUrl: opts.fallbackHlsUrl } : {}),
+          ...(opts.edgeTicket ? { edgeTicket: opts.edgeTicket } : {}),
+          ...(opts.aep1SessionId ? { aep1SessionId: opts.aep1SessionId } : {}),
+          ...(opts.codec ? { codec: opts.codec } : {}),
+          ...(opts.sampleRate ? { sampleRate: opts.sampleRate } : {}),
+          ...(opts.channels ? { channels: opts.channels } : {}),
+          ...(opts.frameUs ? { frameUs: opts.frameUs } : {}),
+          ...(opts.opusWasm ? { opusWasm: opts.opusWasm } : {}),
+          ...(opts.flacWasm ? { flacWasm: opts.flacWasm } : {}),
+          ...(opts.raptorqWasm ? { raptorqWasm: opts.raptorqWasm } : {}),
+          ...(opts.wrqDeadlineMs !== undefined ? { wrqDeadlineMs: opts.wrqDeadlineMs } : {}),
+          ...(opts.wrqSyntheticLossPct !== undefined ? { wrqSyntheticLossPct: opts.wrqSyntheticLossPct } : {}),
+          ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+          ...(opts.RTCPeerConnectionCtor ? { RTCPeerConnectionCtor: opts.RTCPeerConnectionCtor } : {}),
+          ...(opts.canvas !== undefined ? { canvas: opts.canvas } : {}),
+          ...(opts.edgeNode ? { edgeNode: opts.edgeNode } : {}),
+          ...(opts.edgeRegion ? { edgeRegion: opts.edgeRegion } : {}),
+          ...(opts.edgeSite ? { edgeSite: opts.edgeSite } : {}),
+          ...(opts.edgeRttMs !== undefined ? { edgeRttMs: opts.edgeRttMs } : {}),
+        });
+        return;
+      }
+      throw wtErr;
+    }
+  }
+
   /** Direct connection to a WHEP Unreliable WebRTC UDP DataChannel endpoint carrying AEP1 + VEP1 + WSK2 datagrams. */
   async connectDirectWebRtcUdp(
     whepUrl: string,
@@ -705,6 +807,7 @@ export class WaveyPlayerEngine {
     } = {},
   ): Promise<void> {
     this.stop();
+    this.connectStartedAt = Date.now();
     if (opts.edgeRttMs !== undefined) this.measuredEdgeRttMs = Math.max(0, Math.min(1500, Math.round(opts.edgeRttMs)));
     if (opts.canvas !== undefined) this.videoCanvas = opts.canvas;
     this.setState('connecting');
@@ -1339,6 +1442,9 @@ export class WaveyPlayerEngine {
     // smoothly time-scales cushion up and absorbs all subsequent stalls with zero underruns.
     if (this.loopbackTimer || gapMs <= 28 || gapMs > 600) return;
     const now = Date.now();
+    // Ignore startup keyframe-join gaps during the first 1.5s so low-latency UDP/QUIC
+    // buffers don't permanently inflate before steady streaming begins.
+    if (this.connectStartedAt > 0 && now - this.connectStartedAt < 1500) return;
     if (gapMs >= this.peakGapMs || now - this.peakGapAt > 15_000) {
       this.peakGapMs = gapMs;
       this.peakGapAt = now;

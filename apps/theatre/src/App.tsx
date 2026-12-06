@@ -63,13 +63,14 @@ interface WaveyPlayBootstrap {
 
 type TheatreView = 'stage' | 'signal';
 type ReferenceCodec = 'opus-custom' | 'flac';
-type HlsDeliveryMode = 'tail-stream' | 'parts' | 'tail' | 'webrtc-raptorq';
+type HlsDeliveryMode = 'parts' | 'tail-stream' | 'tail' | 'webtransport' | 'webrtc-raptorq';
 
 const HLS_DELIVERY_MODES: { id: HlsDeliveryMode; label: string; tip: string }[] = [
   { id: 'parts', label: 'Stateless Blocking Parts', tip: 'Default: 8-wide pipelined blocking GET part<seq>.mp4 directly ahead of live edge (0 playlist reloads, 0.5 RTT, independent H3 streams)' },
+  { id: 'webtransport', label: 'WebTransport → WebRTC (RaptorQ)', tip: 'HTTP/3 QUIC Unreliable Datagrams with 0-RTT RaptorQ FEC and automatic WebRTC DataChannel fallback' },
   { id: 'tail-stream', label: 'Stream Push (H2/H3)', tip: 'Single persistent HTTP/2+3 /live/tail-bundle-stream?parts=1 push (0.5 RTT)' },
   { id: 'tail', label: 'Stateless /tail Batch', tip: 'Stateless Needletail /tail?after=N&parts=K batched fetches' },
-  { id: 'webrtc-raptorq', label: 'WebRTC UDP + RaptorQ', tip: 'Unreliable WebRTC DataChannel (ordered=false, maxRetransmits=0) with 0-RTT RaptorQ fountain FEC and deadline expiry' },
+  { id: 'webrtc-raptorq', label: 'WebRTC UDP + RaptorQ', tip: 'Direct unreliable WebRTC DataChannel (ordered=false, maxRetransmits=0) with 0-RTT RaptorQ fountain FEC' },
 ];
 
 const TRANSPORTS: { id: TransportPreference; label: string }[] = [
@@ -222,7 +223,11 @@ export function App() {
   const [view, setView] = useState<TheatreView>(initialParams.get('view') === 'signal' ? 'signal' : 'stage');
   const initialHls = initialParams.get('hls');
   const [hlsMode, setHlsMode] = useState<HlsDeliveryMode>(
-    initialHls === 'parts' || initialHls === 'tail' || initialHls === 'tail-stream' || initialHls === 'webrtc-raptorq'
+    initialHls === 'parts' ||
+      initialHls === 'tail' ||
+      initialHls === 'tail-stream' ||
+      initialHls === 'webtransport' ||
+      initialHls === 'webrtc-raptorq'
       ? initialHls
       : 'parts',
   );
@@ -673,7 +678,27 @@ export function App() {
         setState('playing');
         return;
       }
-      if (activeHlsMode === 'webrtc-raptorq' && isVideoStream) {
+      if (activeHlsMode === 'webtransport' && isVideoStream) {
+        const raptorqWasm = await loadRaptorQWasm().catch(() => undefined);
+        await engineRef.current.connectDirectWebTransport(
+          `${edgeOrigin}/`,
+          {
+            fallbackRtcUrl: `${edgeOrigin}/rtc/${encodeURIComponent(targetStream)}${tQuery}`,
+            fallbackHlsUrl: hlsPlaylistUrl,
+            aep1SessionId: targetStream,
+            ...(ticket.trim() ? { edgeTicket: ticket.trim() } : {}),
+            codec,
+            sampleRate: 48_000,
+            channels: 2,
+            frameUs,
+            ...(raptorqWasm ? { raptorqWasm } : {}),
+            wrqDeadlineMs: initialWrqDeadline,
+            ...(initialLossPct > 0 ? { wrqSyntheticLossPct: initialLossPct } : {}),
+            ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region, ...(typeof targetEdge.rttMs === 'number' ? { edgeRttMs: targetEdge.rttMs } : {}) } : {}),
+            canvas: videoCanvasRef.current,
+          },
+        );
+      } else if (activeHlsMode === 'webrtc-raptorq' && isVideoStream) {
         const raptorqWasm = await loadRaptorQWasm().catch(() => undefined);
         await engineRef.current.connectDirectWebRtcUdp(
           `${edgeOrigin}/rtc/${encodeURIComponent(targetStream)}${tQuery}`,
@@ -693,7 +718,7 @@ export function App() {
         );
       } else if (activeTransport === 'll-hls' || (isVideoStream && activeTransport === 'auto')) {
         const videoInitialParts = Math.max(4, Math.min(8, Math.ceil(((targetEdge?.rttMs ?? 45) * 1.4) / 33)));
-        const llHlsMode = activeHlsMode === 'webrtc-raptorq' ? 'tail-stream' : activeHlsMode;
+        const llHlsMode = activeHlsMode === 'webrtc-raptorq' || activeHlsMode === 'webtransport' ? 'parts' : activeHlsMode;
         await engineRef.current.connectDirectLlHls(
           hlsPlaylistUrl,
           {

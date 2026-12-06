@@ -1,8 +1,11 @@
 // WebTransport HTTP/3 Unreliable Datagram transport for lowest-latency AEP1 delivery (~10-25 ms glass-to-ear).
 
-import { Aep1Reassembler, subscriptionMessage, type FecDecoder } from '../aep1';
+import { Aep1Reassembler, AudioSampleFormat, subscriptionMessage, type FecDecoder } from '../aep1';
+import { demuxFmp4Fragments, parseInitSegment, type ParsedInitSegment } from '../fmp4';
 import { isVep1Datagram, Vep1Reassembler } from '../vep1';
+import { isWrq1Datagram, Wrq1Receiver, type RaptorQWasmModule, type Wrq1CompletedObject } from '../wrq1';
 import { payloadKindToCodec, type EncodedAudioUnit, type MediaTransport, type TransportSink } from './transport';
+import type { EncodedVideoUnit } from '../video/video-player';
 
 export interface WebTransportConfig {
   url: string;
@@ -10,6 +13,9 @@ export interface WebTransportConfig {
   aep1SessionId?: string;
   edgeTicket?: string;
   fec?: FecDecoder;
+  raptorqWasm?: RaptorQWasmModule;
+  wrqDeadlineMs?: number;
+  wrqSyntheticLossPct?: number;
   sink: TransportSink;
   WebTransportCtor?: typeof WebTransport;
   connectTimeoutMs?: number;
@@ -30,6 +36,8 @@ export class WebTransportLane implements MediaTransport {
   private readonly cfg: WebTransportConfig;
   private readonly reassembler: Aep1Reassembler;
   private readonly videoReassembler = new Vep1Reassembler();
+  private readonly wrqReceiver: Wrq1Receiver;
+  private wrqInitSegment: ParsedInitSegment | undefined;
   private readonly now: () => number;
   private wt: WebTransport | undefined;
   private stopped = false;
@@ -45,6 +53,12 @@ export class WebTransportLane implements MediaTransport {
     this.reassembler = new Aep1Reassembler({
       ...(cfg.aep1SessionId ? { sessionId: cfg.aep1SessionId } : {}),
       ...(cfg.fec ? { fec: cfg.fec } : {}),
+    });
+    this.wrqReceiver = new Wrq1Receiver({
+      ...(cfg.raptorqWasm ? { raptorqWasm: cfg.raptorqWasm } : {}),
+      ...(cfg.wrqDeadlineMs !== undefined ? { deadlineMs: cfg.wrqDeadlineMs } : {}),
+      ...(cfg.wrqSyntheticLossPct !== undefined ? { syntheticLossPct: cfg.wrqSyntheticLossPct } : {}),
+      now: this.now,
     });
   }
 
@@ -92,6 +106,9 @@ export class WebTransportLane implements MediaTransport {
         if (!this.gotMedia) void this.sendSubscribe();
       }, 400),
       setInterval(() => {
+        this.flushWrqObjects(this.wrqReceiver.drain());
+      }, 6),
+      setInterval(() => {
         const idle = this.now() - this.lastDatagramAt;
         if (idle > (this.cfg.idleFailMs ?? 3000)) {
           this.fail(`WebTransport idle for ${Math.round(idle)} ms`);
@@ -122,6 +139,11 @@ export class WebTransportLane implements MediaTransport {
         if (!value) continue;
         this.lastDatagramAt = this.now();
         const bytes = value as Uint8Array;
+        if (isWrq1Datagram(bytes)) {
+          this.gotMedia = true;
+          this.flushWrqObjects(this.wrqReceiver.push(bytes));
+          continue;
+        }
         if (isVep1Datagram(bytes)) {
           const prevDrops = this.videoReassembler.stats.droppedIncompleteFrames;
           const vFrame = this.videoReassembler.push(bytes);
@@ -189,6 +211,82 @@ export class WebTransportLane implements MediaTransport {
     }
   }
 
+  private flushWrqObjects(drained: { objects: Wrq1CompletedObject[]; expired: number }): void {
+    if (this.stopped) return;
+    if (drained.expired > 0) {
+      this.cfg.sink.onLoss(drained.expired);
+    }
+    for (const obj of drained.objects) {
+      if (obj.kind === 1) {
+        try {
+          this.wrqInitSegment = parseInitSegment(obj.payload);
+        } catch {
+          // ignore malformed init
+        }
+        continue;
+      }
+      if (!this.wrqInitSegment) continue;
+      const t = this.now();
+      if (this.lastArrival !== undefined) this.cfg.sink.onArrivalGap(t - this.lastArrival);
+      this.lastArrival = t;
+
+      const samples = demuxFmp4Fragments(obj.payload, this.wrqInitSegment);
+      const vTrack = this.wrqInitSegment.video;
+      const aTrack = this.wrqInitSegment.audio;
+      const videoUnits: EncodedVideoUnit[] = [];
+      const audioUnits: EncodedAudioUnit[] = [];
+
+      for (const s of samples) {
+        if (vTrack && s.trackId === vTrack.trackId) {
+          videoUnits.push({
+            codec: vTrack.codec,
+            isKeyframe: s.isKeyframe,
+            ptsUs: Math.round((s.pts * 1_000_000) / vTrack.timescale),
+            durationUs: Math.round((s.duration * 1_000_000) / vTrack.timescale),
+            width: vTrack.width,
+            height: vTrack.height,
+            ...(vTrack.description ? { description: vTrack.description } : {}),
+            data: s.data,
+          });
+        } else if (aTrack && s.trackId === aTrack.trackId) {
+          const frames =
+            aTrack.codec === 'pcm'
+              ? Math.floor(
+                  s.data.byteLength /
+                    (aTrack.channels *
+                      (aTrack.pcmFormat === AudioSampleFormat.S16Le
+                        ? 2
+                        : aTrack.pcmFormat === AudioSampleFormat.S32Le
+                          ? 4
+                          : 3)),
+                )
+              : Math.max(1, Math.round((s.duration * aTrack.sampleRate) / aTrack.timescale));
+          audioUnits.push({
+            codec: aTrack.codec,
+            data: s.data,
+            sampleRate: aTrack.sampleRate,
+            channels: aTrack.channels,
+            frames,
+            ...(aTrack.pcmFormat !== undefined ? { pcmFormat: aTrack.pcmFormat } : {}),
+            ptsSamples: Math.round((s.pts * aTrack.sampleRate) / aTrack.timescale),
+            publishedMs: obj.pubMs,
+            repaired: obj.repaired,
+          });
+        }
+      }
+
+      if (videoUnits.length > 0) {
+        this.cfg.sink.onVideoUnits?.(videoUnits, { bytes: obj.wireBytes });
+      }
+      if (audioUnits.length > 0) {
+        this.cfg.sink.onUnits(audioUnits, {
+          bytes: obj.wireBytes,
+          raptorqRepairs: this.wrqReceiver.stats.repairedObjects,
+        });
+      }
+    }
+  }
+
   private fail(message: string): void {
     if (this.stopped) return;
     this.stop();
@@ -200,6 +298,7 @@ export class WebTransportLane implements MediaTransport {
     this.stopped = true;
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
+    this.wrqReceiver.dispose();
     try {
       this.wt?.close();
     } catch {
