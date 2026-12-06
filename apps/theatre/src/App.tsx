@@ -904,18 +904,26 @@ export function App() {
           {isVideoProgramme && (
             <div className="buffer-switch" role="group" aria-label="Video player engine">
               <button
+                type="button"
                 className={!nativeHls ? 'active' : ''}
-                onClick={() => switchToWebCodecs(undefined, isActive)}
-                title="Custom zero-MSE WebCodecs + AudioWorklet LL-HLS player"
+                aria-pressed={!nativeHls}
+                onClick={() => {
+                  if (nativeHls) switchToWebCodecs(undefined, isActive);
+                }}
+                title="Wavey Custom ultra-low-latency LL-HLS player"
               >
-                WebCodecs
+                Custom
               </button>
               <button
+                type="button"
                 className={nativeHls ? 'active' : ''}
-                onClick={() => switchToNativeHls()}
-                title="Native <video> HLS playback (AVFoundation on Safari, hls.js LL-HLS MSE on Chrome/Firefox)"
+                aria-pressed={nativeHls}
+                onClick={() => {
+                  if (!nativeHls) switchToNativeHls();
+                }}
+                title="Browser native <video> HLS playback (AVFoundation on Safari, hls.js MSE on Chrome/Firefox)"
               >
-                Native HLS
+                Native
               </button>
             </div>
           )}
@@ -1092,21 +1100,30 @@ export function App() {
 
             <div className="transport-group">
               {isVideoProgramme && (
-                <button
-                  type="button"
-                  className={`ctrl-btn ${nativeHls ? 'active' : ''}`}
-                  style={{ width: 'auto', padding: '0 10px', fontSize: 11, fontWeight: 600 }}
-                  onClick={() => {
-                    if (nativeHls) {
-                      switchToWebCodecs(undefined, true);
-                    } else {
-                      switchToNativeHls();
-                    }
-                  }}
-                  title={nativeHls ? 'Switch back to Wavey WebCodecs player' : 'Switch to <video> HLS playback (Safari native / hls.js MSE)'}
-                >
-                  {nativeHls ? 'WebCodecs' : 'Native HLS'}
-                </button>
+                <div className="buffer-switch" role="group" aria-label="Video player engine">
+                  <button
+                    type="button"
+                    className={!nativeHls ? 'active' : ''}
+                    aria-pressed={!nativeHls}
+                    onClick={() => {
+                      if (nativeHls) switchToWebCodecs(undefined, true);
+                    }}
+                    title="Wavey Custom ultra-low-latency LL-HLS player"
+                  >
+                    Custom
+                  </button>
+                  <button
+                    type="button"
+                    className={nativeHls ? 'active' : ''}
+                    aria-pressed={nativeHls}
+                    onClick={() => {
+                      if (!nativeHls) switchToNativeHls();
+                    }}
+                    title="Browser native <video> HLS playback (AVFoundation on Safari, hls.js MSE on Chrome/Firefox)"
+                  >
+                    Native
+                  </button>
+                </div>
               )}
               {latencyLabel && (
                 <span className={`latency-whisper num ${isTimeshifted ? 'behind' : ''}`}>
@@ -1342,10 +1359,10 @@ export function App() {
                       ))}
                       <button
                         className={`ops-tab ${nativeHls ? 'active' : ''}`}
-                        title="Native <video> HLS playback (AVFoundation on Safari, hls.js LL-HLS MSE on Chrome/Firefox)"
+                        title="Browser native <video> HLS playback (AVFoundation on Safari, hls.js MSE on Chrome/Firefox)"
                         onClick={() => switchToNativeHls()}
                       >
-                        Native HLS (&lt;video&gt;)
+                        Native (&lt;video&gt;)
                       </button>
                     </div>
                   </div>
