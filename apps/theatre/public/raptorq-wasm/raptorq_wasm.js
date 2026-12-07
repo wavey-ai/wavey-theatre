@@ -1,5 +1,3 @@
-/* @ts-self-types="./raptorq_wasm.d.ts" */
-
 /**
  * Minimal RFC 6330 RaptorQ single-source-block object decoder compiled to WASM.
  * Used by Wavey Theatre's WebRTC Unreliable DataChannel (`WRQ1`) transport to
@@ -44,6 +42,25 @@ export class WasmRaptorQObjectDecoder {
     }
 }
 if (Symbol.dispose) WasmRaptorQObjectDecoder.prototype[Symbol.dispose] = WasmRaptorQObjectDecoder.prototype.free;
+
+/**
+ * Fast single-call batch RFC 6330 RaptorQ single-source-block decoder.
+ * Takes all collected `esis` and a tightly packed `flat_symbols` buffer of length `esis.len() * symbol_size`
+ * (each symbol zero-padded to `symbol_size`), avoiding per-symbol JS<->WASM boundary crossings.
+ * @param {number} transfer_len
+ * @param {number} symbol_size
+ * @param {Uint32Array} esis
+ * @param {Uint8Array} flat_symbols
+ * @returns {Uint8Array | undefined}
+ */
+export function decodeObject(transfer_len, symbol_size, esis, flat_symbols) {
+    const ptr0 = passArray32ToWasm0(esis, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passArray8ToWasm0(flat_symbols, wasm.__wbindgen_malloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.decodeObject(transfer_len, symbol_size, ptr0, len0, ptr1, len1);
+    return ret;
+}
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
@@ -88,12 +105,27 @@ function getStringFromWasm0(ptr, len) {
     return decodeText(ptr >>> 0, len);
 }
 
+let cachedUint32ArrayMemory0 = null;
+function getUint32ArrayMemory0() {
+    if (cachedUint32ArrayMemory0 === null || cachedUint32ArrayMemory0.byteLength === 0) {
+        cachedUint32ArrayMemory0 = new Uint32Array(wasm.memory.buffer);
+    }
+    return cachedUint32ArrayMemory0;
+}
+
 let cachedUint8ArrayMemory0 = null;
 function getUint8ArrayMemory0() {
     if (cachedUint8ArrayMemory0 === null || cachedUint8ArrayMemory0.byteLength === 0) {
         cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);
     }
     return cachedUint8ArrayMemory0;
+}
+
+function passArray32ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 4, 4) >>> 0;
+    getUint32ArrayMemory0().set(arg, ptr / 4);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
 }
 
 function passArray8ToWasm0(arg, malloc) {
@@ -130,6 +162,7 @@ function __wbg_finalize_init(instance, module) {
     wasmInstance = instance;
     wasm = instance.exports;
     wasmModule = module;
+    cachedUint32ArrayMemory0 = null;
     cachedUint8ArrayMemory0 = null;
     wasm.__wbindgen_start();
     return wasm;

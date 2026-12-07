@@ -1,7 +1,7 @@
 // WebTransport HTTP/3 Unreliable Datagram transport for lowest-latency AEP1 delivery (~10-25 ms glass-to-ear).
 
 import { Aep1Reassembler, AudioSampleFormat, subscriptionMessage, type FecDecoder } from '../aep1';
-import { demuxFmp4Fragments, parseInitSegment, type ParsedInitSegment } from '../fmp4';
+import { demuxFmp4Fragments, parseInitSegment, ptsToSamples, ptsToUs, type ParsedInitSegment } from '../fmp4';
 import { isVep1Datagram, Vep1Reassembler } from '../vep1';
 import { isWrq1Datagram, Wrq1Receiver, type RaptorQWasmModule, type Wrq1CompletedObject } from '../wrq1';
 import { payloadKindToCodec, type EncodedAudioUnit, type MediaTransport, type TransportSink } from './transport';
@@ -45,6 +45,9 @@ export class WebTransportLane implements MediaTransport {
   private lastArrival: number | undefined;
   private lastDatagramAt = 0;
   private lastEpochId: bigint | null = null;
+  private caughtUpAudio = false;
+  private highestMediaSeq: bigint | null = null;
+  private subRetryTimer: ReturnType<typeof setTimeout> | undefined;
   private timers: ReturnType<typeof setInterval>[] = [];
 
   constructor(cfg: WebTransportConfig) {
@@ -99,12 +102,28 @@ export class WebTransportLane implements MediaTransport {
       .then(() => this.fail('WebTransport session closed by edge'))
       .catch((e: unknown) => this.fail(`WebTransport closed: ${e instanceof Error ? e.message : String(e)}`));
 
-    await this.sendSubscribe();
     this.lastDatagramAt = this.now();
+    // Start reading datagrams BEFORE sending subscribe so zero early packets are missed.
+    void this.readLoop(wt);
+    await this.sendSubscribe();
+
+    // Aggressive exponential backoff for unreliable subscribe retry until first media datagram arrives.
+    const subBackoffMs = [25, 60, 120, 250, 400];
+    let subAttempt = 0;
+    const scheduleSubRetry = () => {
+      if (this.stopped || this.gotMedia) return;
+      const delay = subBackoffMs[Math.min(subAttempt, subBackoffMs.length - 1)]!;
+      subAttempt += 1;
+      this.subRetryTimer = setTimeout(() => {
+        this.subRetryTimer = undefined;
+        if (this.stopped || this.gotMedia) return;
+        void this.sendSubscribe();
+        scheduleSubRetry();
+      }, delay);
+    };
+    scheduleSubRetry();
+
     this.timers.push(
-      setInterval(() => {
-        if (!this.gotMedia) void this.sendSubscribe();
-      }, 400),
       setInterval(() => {
         this.flushWrqObjects(this.wrqReceiver.drain());
       }, 6),
@@ -115,7 +134,6 @@ export class WebTransportLane implements MediaTransport {
         }
       }, 500),
     );
-    void this.readLoop(wt);
   }
 
   private async sendSubscribe(): Promise<void> {
@@ -216,6 +234,15 @@ export class WebTransportLane implements MediaTransport {
     if (drained.expired > 0) {
       this.cfg.sink.onLoss(drained.expired);
     }
+    const rxHigh = this.wrqReceiver.highestMediaSeq;
+    if (rxHigh !== null && (this.highestMediaSeq === null || rxHigh > this.highestMediaSeq)) {
+      this.highestMediaSeq = rxHigh;
+    }
+    for (const obj of drained.objects) {
+      if (obj.kind === 2 && (this.highestMediaSeq === null || obj.seq > this.highestMediaSeq)) {
+        this.highestMediaSeq = obj.seq;
+      }
+    }
     for (const obj of drained.objects) {
       if (obj.kind === 1) {
         try {
@@ -236,19 +263,27 @@ export class WebTransportLane implements MediaTransport {
       const videoUnits: EncodedVideoUnit[] = [];
       const audioUnits: EncodedAudioUnit[] = [];
 
+      const isBehindSeq = this.highestMediaSeq !== null && obj.seq + 2n < this.highestMediaSeq;
+      const ageMs = Date.now() - obj.pubMs;
+      const isStaleAge = ageMs > 260 && ageMs < 60_000;
+      if (!this.caughtUpAudio && (!vTrack || (!isBehindSeq && !isStaleAge))) {
+        this.caughtUpAudio = true;
+      }
+      const suppressAudio = Boolean(vTrack) && (!this.caughtUpAudio || isBehindSeq);
+
       for (const s of samples) {
         if (vTrack && s.trackId === vTrack.trackId) {
           videoUnits.push({
             codec: vTrack.codec,
             isKeyframe: s.isKeyframe,
-            ptsUs: Math.round((s.pts * 1_000_000) / vTrack.timescale),
+            ptsUs: ptsToUs(s.ptsBig, vTrack.timescale),
             durationUs: Math.round((s.duration * 1_000_000) / vTrack.timescale),
             width: vTrack.width,
             height: vTrack.height,
             ...(vTrack.description ? { description: vTrack.description } : {}),
             data: s.data,
           });
-        } else if (aTrack && s.trackId === aTrack.trackId) {
+        } else if (aTrack && s.trackId === aTrack.trackId && !suppressAudio) {
           const frames =
             aTrack.codec === 'pcm'
               ? Math.floor(
@@ -268,7 +303,8 @@ export class WebTransportLane implements MediaTransport {
             channels: aTrack.channels,
             frames,
             ...(aTrack.pcmFormat !== undefined ? { pcmFormat: aTrack.pcmFormat } : {}),
-            ptsSamples: Math.round((s.pts * aTrack.sampleRate) / aTrack.timescale),
+            ...(aTrack.audioConfig ? { audioConfig: aTrack.audioConfig } : {}),
+            ptsSamples: ptsToSamples(s.ptsBig, aTrack.sampleRate, aTrack.timescale),
             publishedMs: obj.pubMs,
             repaired: obj.repaired,
           });
@@ -278,7 +314,7 @@ export class WebTransportLane implements MediaTransport {
       if (videoUnits.length > 0) {
         this.cfg.sink.onVideoUnits?.(videoUnits, { bytes: obj.wireBytes });
       }
-      if (audioUnits.length > 0) {
+      if (audioUnits.length > 0 && !suppressAudio) {
         this.cfg.sink.onUnits(audioUnits, {
           bytes: obj.wireBytes,
           raptorqRepairs: this.wrqReceiver.stats.repairedObjects,
@@ -296,14 +332,22 @@ export class WebTransportLane implements MediaTransport {
   resync(): void {
     if (this.stopped) return;
     this.wrqReceiver.resync();
+    this.caughtUpAudio = false;
+    this.highestMediaSeq = null;
     this.lastArrival = undefined;
   }
 
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
+    if (this.subRetryTimer !== undefined) {
+      clearTimeout(this.subRetryTimer);
+      this.subRetryTimer = undefined;
+    }
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
+    this.caughtUpAudio = false;
+    this.highestMediaSeq = null;
     this.wrqReceiver.dispose();
     try {
       this.wt?.close();

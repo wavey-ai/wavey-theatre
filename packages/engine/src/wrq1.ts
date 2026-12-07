@@ -19,6 +19,8 @@ export interface RaptorQWasmDecoderHandle {
 
 export interface RaptorQWasmModule {
   WasmRaptorQObjectDecoder: new (transferLen: number, symbolSize: number) => RaptorQWasmDecoderHandle;
+  /** Optional single-call batch decoder avoiding per-symbol JS<->WASM boundary crossings. */
+  decodeObject?(transferLen: number, symbolSize: number, esis: Uint32Array, flatSymbols: Uint8Array): Uint8Array | undefined;
 }
 
 export interface Wrq1Packet {
@@ -102,6 +104,7 @@ interface PendingObject {
   repairs: Map<number, Uint8Array>;
   wasmDecoder?: RaptorQWasmDecoderHandle;
   fedEsis?: Set<number>;
+  lastAttemptedTotal?: number;
 }
 
 export interface Wrq1ReceiverConfig {
@@ -123,7 +126,12 @@ export class Wrq1Receiver {
   private pendingMedia = new Map<bigint, PendingObject>();
   private completedMedia = new Map<bigint, Wrq1CompletedObject>();
   private nextEmitSeq: bigint | null = null;
+  private highestSeenMediaSeq: bigint | null = null;
   private startedAtMs: number | null = null;
+
+  get highestMediaSeq(): bigint | null {
+    return this.highestSeenMediaSeq;
+  }
 
   readonly stats: Wrq1Stats = {
     datagramsIn: 0,
@@ -157,7 +165,7 @@ export class Wrq1Receiver {
     if (pkt.kind === 1) {
       if (this.initDelivered) return { objects: [], expired: 0 };
       const obj = this.getOrCreateInit(pkt, t);
-      const solved = this.ingestSymbol(obj, pkt, bytes.byteLength);
+      const solved = this.ingestSymbol(obj, pkt, bytes.byteLength, t);
       if (solved) {
         this.freePending(obj);
         this.pendingInit = null;
@@ -171,6 +179,9 @@ export class Wrq1Receiver {
     }
 
     // Media part (kind === 2)
+    if (this.highestSeenMediaSeq === null || pkt.seq > this.highestSeenMediaSeq) {
+      this.highestSeenMediaSeq = pkt.seq;
+    }
     if (this.nextEmitSeq !== null && pkt.seq < this.nextEmitSeq) {
       // Stale packet for an already emitted/expired sequence: discard immediately
       return { objects: [], expired: 0 };
@@ -178,6 +189,7 @@ export class Wrq1Receiver {
     if (this.nextEmitSeq !== null && pkt.seq > this.nextEmitSeq + 120n) {
       // Large sequence discontinuity (e.g. publisher restart): reset cursor cleanly
       this.clearMediaState();
+      this.highestSeenMediaSeq = pkt.seq;
     }
     if (this.completedMedia.has(pkt.seq)) {
       // Already reconstructed this object (extra trailing repair symbol): ignore
@@ -203,7 +215,7 @@ export class Wrq1Receiver {
       this.pendingMedia.set(pkt.seq, obj);
     }
 
-    const solved = this.ingestSymbol(obj, pkt, bytes.byteLength);
+    const solved = this.ingestSymbol(obj, pkt, bytes.byteLength, t);
     if (solved) {
       this.freePending(obj);
       this.pendingMedia.delete(pkt.seq);
@@ -221,18 +233,44 @@ export class Wrq1Receiver {
     let expired = 0;
     const t = this.now();
 
-    // Anchor initial sequence on the first completed keyframe (or any completed part after 400ms)
+    // Retry deferred K+0 batch WASM solves once min-age elapsed so no object waits unnecessarily for expiry.
+    if (this.pendingInit && !this.initDelivered) {
+      const solvedInit = this.trySolveWasm(this.pendingInit, t);
+      if (solvedInit) {
+        this.freePending(this.pendingInit);
+        this.pendingInit = null;
+        this.initDelivered = true;
+        this.stats.completedObjects += 1;
+        if (solvedInit.repaired) this.stats.repairedObjects += 1;
+        out.push(solvedInit);
+      }
+    }
+    if (this.wasm && this.pendingMedia.size > 0) {
+      for (const [seq, p] of this.pendingMedia) {
+        if (p.repairs.size === 0 || p.sources.size + p.repairs.size < p.k) continue;
+        const solved = this.trySolveWasm(p, t);
+        if (solved) {
+          this.freePending(p);
+          this.pendingMedia.delete(seq);
+          this.completedMedia.set(seq, solved);
+          this.stats.completedObjects += 1;
+          if (solved.repaired) this.stats.repairedObjects += 1;
+        }
+      }
+    }
+
+    // Anchor initial sequence on the latest completed keyframe (or latest completed part after 400ms)
     if (this.nextEmitSeq === null) {
       let bestKey: bigint | null = null;
-      let earliestAny: bigint | null = null;
+      let latestAny: bigint | null = null;
       for (const [seq, item] of this.completedMedia) {
-        if (item.isKeyframe && (bestKey === null || seq < bestKey)) bestKey = seq;
-        if (earliestAny === null || seq < earliestAny) earliestAny = seq;
+        if (item.isKeyframe && (bestKey === null || seq > bestKey)) bestKey = seq;
+        if (latestAny === null || seq > latestAny) latestAny = seq;
       }
       if (bestKey !== null) {
         this.nextEmitSeq = bestKey;
-      } else if (earliestAny !== null && this.startedAtMs !== null && t - this.startedAtMs >= 400) {
-        this.nextEmitSeq = earliestAny;
+      } else if (latestAny !== null && this.startedAtMs !== null && t - this.startedAtMs >= 400) {
+        this.nextEmitSeq = latestAny;
       } else {
         // Drop stale pending parts older than 1.5s while waiting for first keyframe
         for (const [seq, p] of this.pendingMedia) {
@@ -319,6 +357,7 @@ export class Wrq1Receiver {
     this.pendingMedia.clear();
     this.completedMedia.clear();
     this.nextEmitSeq = null;
+    this.highestSeenMediaSeq = null;
   }
 
   private getOrCreateInit(pkt: Wrq1Packet, t: number): PendingObject {
@@ -346,13 +385,19 @@ export class Wrq1Receiver {
     return this.pendingInit;
   }
 
-  private ingestSymbol(obj: PendingObject, pkt: Wrq1Packet, wireBytes: number): Wrq1CompletedObject | null {
+  private ingestSymbol(obj: PendingObject, pkt: Wrq1Packet, wireBytes: number, nowMs: number): Wrq1CompletedObject | null {
     obj.wireBytes += wireBytes;
-    const copy = new Uint8Array(pkt.symbol);
 
+    // Zero-copy storage when the datagram owns its backing ArrayBuffer; copy only if sliced from a larger shared pool.
+    // Check deduplication BEFORE allocating any copy.
+    const materialize = (): Uint8Array =>
+      pkt.symbol.buffer.byteLength <= wireBytes + 64 ? pkt.symbol : new Uint8Array(pkt.symbol);
+
+    let inserted = false;
     if (pkt.esi < obj.k) {
       if (!obj.sources.has(pkt.esi)) {
-        obj.sources.set(pkt.esi, copy);
+        obj.sources.set(pkt.esi, materialize());
+        inserted = true;
       }
       // Systematic zero-WASM fast path: all K source symbols received in any order!
       if (obj.sources.size === obj.k) {
@@ -374,59 +419,94 @@ export class Wrq1Receiver {
         };
       }
     } else if (!obj.repairs.has(pkt.esi)) {
-      obj.repairs.set(pkt.esi, copy);
+      obj.repairs.set(pkt.esi, materialize());
+      inserted = true;
     }
 
-    // 0-RTT RaptorQ Fountain Recovery path via WASM once total symbols >= K
+    if (!inserted) return null;
+    return this.trySolveWasm(obj, nowMs);
+  }
+
+  private trySolveWasm(obj: PendingObject, nowMs: number): Wrq1CompletedObject | null {
+    // 0-RTT RaptorQ Fountain Recovery path via WASM.
+    // Prefer waiting for K+1 symbols (or K once age >= min(25, deadlineMs/2)) to avoid ~1% RFC 6330 rank retries.
     const total = obj.sources.size + obj.repairs.size;
-    if (this.wasm && total >= obj.k && obj.repairs.size > 0) {
-      if (!obj.wasmDecoder) {
-        obj.wasmDecoder = new this.wasm.WasmRaptorQObjectDecoder(obj.transferLen, obj.symbolSize);
-        obj.fedEsis = new Set();
-        for (const [esi, sym] of obj.sources) {
-          obj.fedEsis.add(esi);
-          const solved = obj.wasmDecoder.addSymbol(esi, sym);
-          if (solved) {
-            return {
-              kind: obj.kind,
-              seq: obj.seq,
-              pubMs: obj.pubMs,
-              isKeyframe: obj.isKeyframe,
-              repaired: true,
-              payload: solved,
-              wireBytes: obj.wireBytes,
-            };
-          }
-        }
-        for (const [esi, sym] of obj.repairs) {
-          obj.fedEsis.add(esi);
-          const solved = obj.wasmDecoder.addSymbol(esi, sym);
-          if (solved) {
-            return {
-              kind: obj.kind,
-              seq: obj.seq,
-              pubMs: obj.pubMs,
-              isKeyframe: obj.isKeyframe,
-              repaired: true,
-              payload: solved,
-              wireBytes: obj.wireBytes,
-            };
-          }
-        }
-      } else if (obj.fedEsis && !obj.fedEsis.has(pkt.esi)) {
-        obj.fedEsis.add(pkt.esi);
-        const solved = obj.wasmDecoder.addSymbol(pkt.esi, copy);
-        if (solved) {
-          return {
-            kind: obj.kind,
-            seq: obj.seq,
-            pubMs: obj.pubMs,
-            isKeyframe: obj.isKeyframe,
-            repaired: true,
-            payload: solved,
-            wireBytes: obj.wireBytes,
-          };
-        }
+    if (!this.wasm || obj.repairs.size === 0 || total < obj.k) return null;
+    const minAge = Math.min(25, this.deadlineMs / 2);
+    if (total < obj.k + 1 && nowMs - obj.firstSeenMs < minAge) {
+      return null;
+    }
+
+    // Fast single-call batch WASM entry point (1 JS<->WASM crossing instead of K crossings)
+    if (typeof this.wasm.decodeObject === 'function') {
+      if (obj.lastAttemptedTotal === total) return null;
+      obj.lastAttemptedTotal = total;
+      const esis = new Uint32Array(total);
+      const flat = new Uint8Array(total * obj.symbolSize);
+      let idx = 0;
+      for (const [esi, sym] of obj.sources) {
+        esis[idx] = esi;
+        const take = Math.min(sym.byteLength, obj.symbolSize);
+        if (take > 0) flat.set(sym.subarray(0, take), idx * obj.symbolSize);
+        idx += 1;
+      }
+      for (const [esi, sym] of obj.repairs) {
+        esis[idx] = esi;
+        const take = Math.min(sym.byteLength, obj.symbolSize);
+        if (take > 0) flat.set(sym.subarray(0, take), idx * obj.symbolSize);
+        idx += 1;
+      }
+      const solved = this.wasm.decodeObject(obj.transferLen, obj.symbolSize, esis, flat);
+      if (solved) {
+        return {
+          kind: obj.kind,
+          seq: obj.seq,
+          pubMs: obj.pubMs,
+          isKeyframe: obj.isKeyframe,
+          repaired: true,
+          payload: solved,
+          wireBytes: obj.wireBytes,
+        };
+      }
+      return null;
+    }
+
+    // Fallback: incremental WasmRaptorQObjectDecoder
+    if (!obj.wasmDecoder) {
+      obj.wasmDecoder = new this.wasm.WasmRaptorQObjectDecoder(obj.transferLen, obj.symbolSize);
+      obj.fedEsis = new Set();
+    }
+    const fed = obj.fedEsis!;
+    for (const [esi, sym] of obj.sources) {
+      if (fed.has(esi)) continue;
+      fed.add(esi);
+      const solved = obj.wasmDecoder.addSymbol(esi, sym);
+      if (solved) {
+        return {
+          kind: obj.kind,
+          seq: obj.seq,
+          pubMs: obj.pubMs,
+          isKeyframe: obj.isKeyframe,
+          repaired: true,
+          payload: solved,
+          wireBytes: obj.wireBytes,
+        };
+      }
+    }
+    for (const [esi, sym] of obj.repairs) {
+      if (fed.has(esi)) continue;
+      fed.add(esi);
+      const solved = obj.wasmDecoder.addSymbol(esi, sym);
+      if (solved) {
+        return {
+          kind: obj.kind,
+          seq: obj.seq,
+          pubMs: obj.pubMs,
+          isKeyframe: obj.isKeyframe,
+          repaired: true,
+          payload: solved,
+          wireBytes: obj.wireBytes,
+        };
       }
     }
 

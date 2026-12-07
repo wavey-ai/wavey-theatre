@@ -43,6 +43,7 @@ export interface VideoPlayerOptions {
 export class WaveyVideoPlayer {
   private readonly opts: VideoPlayerOptions;
   private canvas: HTMLCanvasElement | null;
+  private ctx2d: CanvasRenderingContext2D | null = null;
   private decoder: VideoDecoder | null = null;
   private configuredKey = '';
   private waitingForKeyframe = true;
@@ -50,6 +51,8 @@ export class WaveyVideoPlayer {
   private decodeStartByPts = new Map<number, number>();
   private rafId: number | null = null;
   private running = false;
+  private hidden = false;
+  private onVisibilityChange: (() => void) | null = null;
 
   // Live clock anchoring for video-only low-latency pacing (and fallback if audio stalls)
   private basePtsUs: number | null = null;
@@ -74,10 +77,26 @@ export class WaveyVideoPlayer {
     this.opts = opts;
     this.canvas = opts.canvas ?? null;
     this.fpsWindowAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this.hidden = Boolean(document.hidden);
+      this.onVisibilityChange = () => {
+        this.hidden = Boolean(document.hidden);
+        if (this.hidden) {
+          this.flushQueue();
+          this.waitingForKeyframe = true;
+        } else {
+          this.requestKeyframeSync();
+        }
+      };
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+    }
   }
 
   setCanvas(canvas: HTMLCanvasElement | null): void {
-    this.canvas = canvas;
+    if (this.canvas !== canvas) {
+      this.canvas = canvas;
+      this.ctx2d = null;
+    }
   }
 
   getStats(): VideoStats {
@@ -121,6 +140,19 @@ export class WaveyVideoPlayer {
     const VD = (globalThis as { VideoDecoder?: typeof VideoDecoder }).VideoDecoder;
     const EVC = (globalThis as { EncodedVideoChunk?: typeof EncodedVideoChunk }).EncodedVideoChunk;
     if (!VD || !EVC) return;
+
+    // When tab is hidden, rAF pauses to 0 Hz; skip non-keyframe decode and keep queue flushed
+    // so hardware VideoDecoder surface pools (16-32 surfaces) never deadlock!
+    if (this.hidden || (typeof document !== 'undefined' && document.hidden)) {
+      this.flushQueue();
+      if (!unit.isKeyframe) {
+        this.waitingForKeyframe = true;
+        this.droppedFrames += 1;
+        return;
+      }
+      this.waitingForKeyframe = true;
+      return;
+    }
 
     let descKey = 'none';
     if (unit.description) {
@@ -184,11 +216,16 @@ export class WaveyVideoPlayer {
 
   stop(): void {
     this.running = false;
+    if (this.onVisibilityChange && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+      this.onVisibilityChange = null;
+    }
     if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
     this.flushQueue();
+    this.ctx2d = null;
     try {
       this.decoder?.close();
     } catch {
@@ -215,6 +252,11 @@ export class WaveyVideoPlayer {
 
     const decoder = new VD({
       output: (frame: VideoFrame) => {
+        if (this.hidden || (typeof document !== 'undefined' && document.hidden)) {
+          frame.close();
+          this.droppedFrames += 1;
+          return;
+        }
         const ptsUs = frame.timestamp;
         this.decodedFrames += 1;
         this.width = frame.displayWidth || frame.codedWidth;
@@ -227,18 +269,33 @@ export class WaveyVideoPlayer {
           this.decodeLatencyMs = this.decodeLatencyMs === 0 ? nowMs - started : this.decodeLatencyMs * 0.8 + (nowMs - started) * 0.2;
         }
 
-        // Keep decoded queue bounded (~90 frames / 3.0s @ 30fps) so A/V-synced frames waiting
-        // behind Stable or transatlantic RTT audio buffers (>800ms) are NEVER prematurely evicted
-        // before the audio clock reaches their PTS!
-        while (this.queue.length >= 90) {
+        // Paint the very first frame immediately and close it (no double-paint!) so viewers never stare at a black canvas.
+        if (this.renderedFrames === 0 && this.queue.length === 0) {
+          try {
+            this.paintToCanvas(frame);
+            this.renderedFrames += 1;
+            this.fpsFrames += 1;
+            this.opts.onStats?.(this.getStats());
+          } finally {
+            frame.close();
+          }
+          this.ensureRenderLoop();
+          return;
+        }
+
+        // Cap decoded queue strictly at 10 frames so hardware VideoDecoder surface pools (16-32 surfaces) never exhaust.
+        while (this.queue.length >= 10) {
           const old = this.queue.shift();
           old?.frame.close();
           this.droppedFrames += 1;
         }
-        this.queue.push({ frame, ptsUs });
-        // Paint the very first frame immediately so viewers never stare at a black canvas while audio primes.
-        if (this.renderedFrames === 0 && this.queue.length === 1) {
-          this.paintToCanvas(frame);
+        // Maintain PTS order (handles B-frame or out-of-order decode outputs cleanly).
+        if (this.queue.length === 0 || ptsUs >= this.queue[this.queue.length - 1]!.ptsUs) {
+          this.queue.push({ frame, ptsUs });
+        } else {
+          let idx = this.queue.length - 1;
+          while (idx > 0 && this.queue[idx - 1]!.ptsUs > ptsUs) idx -= 1;
+          this.queue.splice(idx, 0, { frame, ptsUs });
         }
         this.ensureRenderLoop();
       },
@@ -307,19 +364,19 @@ export class WaveyVideoPlayer {
       while (this.queue.length > 0) {
         const head = this.queue[0]!;
         const driftMs = (head.ptsUs - audioUs) / 1000;
-        if (driftMs < -45 && this.queue.length > 1) {
+        if (driftMs < -45 && driftMs >= -2500 && this.queue.length > 1) {
           this.queue.shift()!.frame.close();
           this.droppedFrames += 1;
           continue;
         }
-        if (driftMs <= 16 || driftMs > 2500) {
+        if (driftMs <= 16 || Math.abs(driftMs) > 2500) {
           if (chosen) {
             chosen.frame.close();
             this.droppedFrames += 1;
           }
           chosen = this.queue.shift()!;
           this.avDriftMs = driftMs;
-          if (driftMs > 2500) break;
+          if (Math.abs(driftMs) > 2500) break;
         } else {
           // Frame is early; wait for audio clock to catch up
           this.avDriftMs = driftMs;
@@ -369,12 +426,15 @@ export class WaveyVideoPlayer {
   private paintToCanvas(frame: VideoFrame): void {
     const canvas = this.canvas;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    if (!this.ctx2d) {
+      this.ctx2d = canvas.getContext('2d', { alpha: false, desynchronized: true });
+    }
+    const ctx = this.ctx2d;
     if (!ctx) return;
 
     const fw = frame.displayWidth || frame.codedWidth || 1;
     const fh = frame.displayHeight || frame.codedHeight || 1;
-    if (fw > 1 && fh > 1 && fw <= 3840 && fh <= 2160 && (canvas.width !== fw || canvas.height !== fh)) {
+    if (fw > 1 && fh > 1 && fw <= 4096 && fh <= 2160 && (canvas.width !== fw || canvas.height !== fh)) {
       canvas.width = fw;
       canvas.height = fh;
     }
@@ -382,15 +442,16 @@ export class WaveyVideoPlayer {
     const ch = canvas.height;
     if (cw <= 0 || ch <= 0) return;
 
-    ctx.fillStyle = '#020204';
-    ctx.fillRect(0, 0, cw, ch);
-
     const fit = this.opts.fit ?? 'contain';
     const scale = fit === 'cover' ? Math.max(cw / fw, ch / fh) : Math.min(cw / fw, ch / fh);
     const dw = Math.round(fw * scale);
     const dh = Math.round(fh * scale);
     const dx = Math.floor((cw - dw) / 2);
     const dy = Math.floor((ch - dh) / 2);
+    if (dx !== 0 || dy !== 0 || dw !== cw || dh !== ch) {
+      ctx.fillStyle = '#020204';
+      ctx.fillRect(0, 0, cw, ch);
+    }
     ctx.drawImage(frame, dx, dy, dw, dh);
   }
 

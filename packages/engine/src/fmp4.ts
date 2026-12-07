@@ -94,8 +94,12 @@ export interface AudioTrackInit {
   channels: 1 | 2;
   pcmFormat?: AudioSampleFormat;
   description?: Uint8Array;
+  /** Raw AudioSpecificConfig extracted from `mp4a`/`esds` DecoderSpecificInfo (tag 0x05). */
+  audioConfig?: Uint8Array;
   preSkip?: number;
 }
+
+export type ParsedAudioTrack = AudioTrackInit;
 
 export type TrackInit = VideoTrackInit | AudioTrackInit;
 
@@ -273,9 +277,89 @@ function parseAudioSampleEntry(bytes: Uint8Array, entry: Box, trackId: number, t
     return { kind: 'audio', trackId, timescale: timescale || sampleRate, sampleEntry: entry.type, codec: 'pcm', sampleRate, channels, pcmFormat };
   }
   if (entry.type === 'mp4a') {
-    return { kind: 'audio', trackId, timescale: timescale || sampleRate, sampleEntry: entry.type, codec: 'aac', sampleRate, channels };
+    const esds = child('esds');
+    const audioConfig = esds ? parseEsdsAudioConfig(bytes.subarray(esds.body, esds.end)) : undefined;
+    let resolvedRate = sampleRate;
+    let resolvedChannels: 1 | 2 = channels;
+    if (audioConfig && audioConfig.byteLength >= 2) {
+      const freqIdx = ((audioConfig[0]! & 0x07) << 1) | ((audioConfig[1]! >>> 7) & 0x01);
+      const ascRate = AAC_FREQ_TABLE[freqIdx];
+      if (ascRate && ascRate > 0 && (audioConfig.byteLength === 2 || resolvedRate === 0)) {
+        resolvedRate = ascRate;
+      }
+      const chCfg = (audioConfig[1]! >>> 3) & 0x0f;
+      if (chCfg === 1) resolvedChannels = 1;
+      else if (chCfg >= 2) resolvedChannels = 2;
+    }
+    return {
+      kind: 'audio',
+      trackId,
+      timescale: timescale || resolvedRate,
+      sampleEntry: entry.type,
+      codec: 'aac',
+      sampleRate: resolvedRate,
+      channels: resolvedChannels,
+      ...(audioConfig ? { audioConfig, description: audioConfig } : {}),
+    };
   }
   return null;
+}
+
+const AAC_FREQ_TABLE = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+
+function readEsdsDescrLength(buf: Uint8Array, pos: number, limit: number): { len: number; next: number } {
+  let len = 0;
+  let read = 0;
+  while (pos + read < limit && read < 4) {
+    const b = buf[pos + read]!;
+    len = (len << 7) | (b & 0x7f);
+    read += 1;
+    if ((b & 0x80) === 0) break;
+  }
+  return { len, next: pos + read };
+}
+
+/** Extracts ISO 14496-3 AudioSpecificConfig (DecoderSpecificInfo, tag 0x05) from an `esds` full-box body. */
+export function parseEsdsAudioConfig(esdsBody: Uint8Array): Uint8Array | undefined {
+  const limit = esdsBody.byteLength;
+  if (limit < 6) return undefined;
+  let p = 4; // skip FullBox version (1) + flags (3)
+
+  const scan = (start: number, end: number): Uint8Array | undefined => {
+    let at = start;
+    while (at + 2 <= end) {
+      const tag = esdsBody[at]!;
+      const { len, next } = readEsdsDescrLength(esdsBody, at + 1, end);
+      const bodyEnd = Math.min(end, next + len);
+      if (tag === 0x05) {
+        return bodyEnd > next ? esdsBody.slice(next, bodyEnd) : undefined;
+      }
+      if (tag === 0x03) {
+        // ES_Descriptor: ES_ID (2) + flags (1) + optional fields
+        let cur = next + 3;
+        if (cur <= bodyEnd) {
+          const flags = esdsBody[next + 2]!;
+          if (flags & 0x80) cur += 2; // streamDependenceFlag
+          if (flags & 0x40 && cur < bodyEnd) cur += 1 + esdsBody[cur]!; // URL_Flag
+          if (flags & 0x20) cur += 2; // OCRstreamFlag
+          const found = scan(cur, bodyEnd);
+          if (found) return found;
+        }
+      } else if (tag === 0x04) {
+        // DecoderConfigDescriptor: 13-byte fixed header before nested DecoderSpecificInfo
+        const cur = next + 13;
+        if (cur < bodyEnd) {
+          const found = scan(cur, bodyEnd);
+          if (found) return found;
+        }
+      }
+      if (bodyEnd <= at) break;
+      at = bodyEnd;
+    }
+    return undefined;
+  };
+
+  return scan(p, limit);
 }
 
 export function opusHeadFromDops(dops: Uint8Array): { description: Uint8Array; preSkip: number } {
@@ -305,118 +389,217 @@ export interface DemuxedSample {
   dts: number;
   /** Presentation timestamp in track timescale (dts + compositionTimeOffset). */
   pts: number;
+  /** Exact 64-bit decode timestamp in track timescale (avoids 53-bit overflow on Unix-epoch tfdt v1). */
+  dtsBig: bigint;
+  /** Exact 64-bit presentation timestamp in track timescale (dtsBig + BigInt(cto)). */
+  ptsBig: bigint;
   duration: number;
   isKeyframe: boolean;
   data: Uint8Array;
 }
 
+/** Converts a 64-bit BigInt PTS in `timescale` units to integer microseconds without 53-bit float64 overflow. */
+export function ptsToUs(ptsBig: bigint, timescale: number): number {
+  const ts = BigInt(Math.max(1, timescale));
+  if (ptsBig < 0n) return -Number(((-ptsBig) * 1_000_000n + ts / 2n) / ts);
+  return Number((ptsBig * 1_000_000n + ts / 2n) / ts);
+}
+
+/** Converts a 64-bit BigInt PTS in `timescale` units to integer audio samples at `sampleRate` without overflow. */
+export function ptsToSamples(ptsBig: bigint, sampleRate: number, timescale: number): number {
+  const ts = BigInt(Math.max(1, timescale));
+  const sr = BigInt(Math.max(1, sampleRate));
+  if (ptsBig < 0n) return -Number(((-ptsBig) * sr + ts / 2n) / ts);
+  return Number((ptsBig * sr + ts / 2n) / ts);
+}
+
+const FOURCC_MOOF = 0x6d6f6f66; // 'moof'
+const FOURCC_TRAF = 0x74726166; // 'traf'
+const FOURCC_TFHD = 0x74666864; // 'tfhd'
+const FOURCC_TFDT = 0x74666474; // 'tfdt'
+const FOURCC_TRUN = 0x7472756e; // 'trun'
+
 /** Demuxes every track sample across one or more `moof`+`mdat` fragments (including Needletail `/tail` batches). */
 export function demuxFmp4Fragments(bytes: Uint8Array, init?: ParsedInitSegment): DemuxedSample[] {
   const dv = view(bytes);
   const samples: DemuxedSample[] = [];
-  const topBoxes = readBoxes(bytes);
+  const totalLen = bytes.byteLength;
 
-  for (let bi = 0; bi < topBoxes.length; bi++) {
-    const moof = topBoxes[bi]!;
-    if (moof.type !== 'moof') continue;
+  let topAt = 0;
+  while (topAt + 8 <= totalLen) {
+    let topSize = dv.getUint32(topAt, false);
+    const topType = dv.getUint32(topAt + 4, false);
+    let topBody = topAt + 8;
+    if (topSize === 1) {
+      if (topAt + 16 > totalLen) break;
+      const large = dv.getBigUint64(topAt + 8, false);
+      if (large > BigInt(totalLen - topAt)) break;
+      topSize = Number(large);
+      topBody = topAt + 16;
+    } else if (topSize === 0) {
+      topSize = totalLen - topAt;
+    }
+    if (topSize < topBody - topAt || topAt + topSize > totalLen) break;
+    const moofEnd = topAt + topSize;
 
-    for (const traf of readBoxes(bytes, moof.body, moof.end).filter((b) => b.type === 'traf')) {
-      const inner = readBoxes(bytes, traf.body, traf.end);
-      const tfhd = inner.find((b) => b.type === 'tfhd');
-      if (!tfhd) throw new Fmp4Error('traf missing tfhd');
-
-      const tfhdFlags = dv.getUint32(tfhd.body, false) & 0xffffff;
-      const trackId = dv.getUint32(tfhd.body + 4, false);
-      const trex = init?.trexDefaults.get(trackId);
-      let at = tfhd.body + 8;
-      let base = moof.start;
-      if (tfhdFlags & 0x000001) {
-        base = Number(dv.getBigUint64(at, false));
-        at += 8;
-      }
-      if (tfhdFlags & 0x000002) at += 4; // sample_description_index
-      let defaultDuration = trex?.duration ?? 0;
-      if (tfhdFlags & 0x000008) {
-        defaultDuration = dv.getUint32(at, false);
-        at += 4;
-      }
-      let defaultSize = trex?.size ?? 0;
-      if (tfhdFlags & 0x000010) {
-        defaultSize = dv.getUint32(at, false);
-        at += 4;
-      }
-      let defaultFlags = trex?.flags ?? 0;
-      if (tfhdFlags & 0x000020) {
-        defaultFlags = dv.getUint32(at, false);
-      }
-
-      const tfdt = inner.find((b) => b.type === 'tfdt');
-      let dts = 0;
-      if (tfdt) {
-        const version = bytes[tfdt.body] ?? 0;
-        dts = version === 1 ? Number(dv.getBigUint64(tfdt.body + 4, false)) : dv.getUint32(tfdt.body + 4, false);
-      }
-
-      for (const trun of inner.filter((b) => b.type === 'trun')) {
-        const trunVersion = bytes[trun.body] ?? 0;
-        const trunFlags = dv.getUint32(trun.body, false) & 0xffffff;
-        const count = dv.getUint32(trun.body + 4, false);
-        let p = trun.body + 8;
-        let offset = base;
-        if (trunFlags & 0x000001) {
-          offset = base + dv.getInt32(p, false);
-          p += 4;
+    if (topType === FOURCC_MOOF) {
+      let trafAt = topBody;
+      while (trafAt + 8 <= moofEnd) {
+        let trafSize = dv.getUint32(trafAt, false);
+        const trafType = dv.getUint32(trafAt + 4, false);
+        let trafBody = trafAt + 8;
+        if (trafSize === 1) {
+          if (trafAt + 16 > moofEnd) break;
+          const large = dv.getBigUint64(trafAt + 8, false);
+          if (large > BigInt(moofEnd - trafAt)) break;
+          trafSize = Number(large);
+          trafBody = trafAt + 16;
+        } else if (trafSize === 0) {
+          trafSize = moofEnd - trafAt;
         }
-        let firstSampleFlags: number | undefined;
-        if (trunFlags & 0x000004) {
-          firstSampleFlags = dv.getUint32(p, false);
-          p += 4;
+        if (trafSize < trafBody - trafAt || trafAt + trafSize > moofEnd) break;
+        const trafEnd = trafAt + trafSize;
+
+        if (trafType === FOURCC_TRAF) {
+          let tfhdBody = -1;
+          let tfdtBody = -1;
+          let childAt = trafBody;
+          while (childAt + 8 <= trafEnd) {
+            let childSize = dv.getUint32(childAt, false);
+            const childType = dv.getUint32(childAt + 4, false);
+            let childBody = childAt + 8;
+            if (childSize === 1) {
+              if (childAt + 16 > trafEnd) break;
+              const large = dv.getBigUint64(childAt + 8, false);
+              if (large > BigInt(trafEnd - childAt)) break;
+              childSize = Number(large);
+              childBody = childAt + 16;
+            } else if (childSize === 0) {
+              childSize = trafEnd - childAt;
+            }
+            if (childSize < childBody - childAt || childAt + childSize > trafEnd) break;
+            if (childType === FOURCC_TFHD && tfhdBody < 0) tfhdBody = childBody;
+            else if (childType === FOURCC_TFDT && tfdtBody < 0) tfdtBody = childBody;
+            childAt += childSize;
+          }
+          if (tfhdBody < 0) throw new Fmp4Error('traf missing tfhd');
+
+          const tfhdFlags = dv.getUint32(tfhdBody, false) & 0xffffff;
+          const trackId = dv.getUint32(tfhdBody + 4, false);
+          const trex = init?.trexDefaults.get(trackId);
+          let at = tfhdBody + 8;
+          let base = topAt;
+          if (tfhdFlags & 0x000001) {
+            base = Number(dv.getBigUint64(at, false));
+            at += 8;
+          }
+          if (tfhdFlags & 0x000002) at += 4; // sample_description_index
+          let defaultDuration = trex?.duration ?? 0;
+          if (tfhdFlags & 0x000008) {
+            defaultDuration = dv.getUint32(at, false);
+            at += 4;
+          }
+          let defaultSize = trex?.size ?? 0;
+          if (tfhdFlags & 0x000010) {
+            defaultSize = dv.getUint32(at, false);
+            at += 4;
+          }
+          let defaultFlags = trex?.flags ?? 0;
+          if (tfhdFlags & 0x000020) {
+            defaultFlags = dv.getUint32(at, false);
+          }
+
+          let dtsBig = 0n;
+          if (tfdtBody >= 0) {
+            const version = bytes[tfdtBody] ?? 0;
+            dtsBig = version === 1 ? dv.getBigUint64(tfdtBody + 4, false) : BigInt(dv.getUint32(tfdtBody + 4, false));
+          }
+
+          let trunAt = trafBody;
+          while (trunAt + 8 <= trafEnd) {
+            let trunSize = dv.getUint32(trunAt, false);
+            const trunType = dv.getUint32(trunAt + 4, false);
+            let trunBody = trunAt + 8;
+            if (trunSize === 1) {
+              if (trunAt + 16 > trafEnd) break;
+              const large = dv.getBigUint64(trunAt + 8, false);
+              if (large > BigInt(trafEnd - trunAt)) break;
+              trunSize = Number(large);
+              trunBody = trunAt + 16;
+            } else if (trunSize === 0) {
+              trunSize = trafEnd - trunAt;
+            }
+            if (trunSize < trunBody - trunAt || trunAt + trunSize > trafEnd) break;
+
+            if (trunType === FOURCC_TRUN) {
+              const trunVersion = bytes[trunBody] ?? 0;
+              const trunFlags = dv.getUint32(trunBody, false) & 0xffffff;
+              const count = dv.getUint32(trunBody + 4, false);
+              let p = trunBody + 8;
+              let offset = base;
+              if (trunFlags & 0x000001) {
+                offset = base + dv.getInt32(p, false);
+                p += 4;
+              }
+              let firstSampleFlags: number | undefined;
+              if (trunFlags & 0x000004) {
+                firstSampleFlags = dv.getUint32(p, false);
+                p += 4;
+              }
+
+              for (let i = 0; i < count; i++) {
+                let duration = defaultDuration;
+                let size = defaultSize;
+                let sampleFlags = i === 0 && firstSampleFlags !== undefined ? firstSampleFlags : defaultFlags;
+                let cto = 0;
+
+                if (trunFlags & 0x000100) {
+                  duration = dv.getUint32(p, false);
+                  p += 4;
+                }
+                if (trunFlags & 0x000200) {
+                  size = dv.getUint32(p, false);
+                  p += 4;
+                }
+                if (trunFlags & 0x000400) {
+                  sampleFlags = dv.getUint32(p, false);
+                  p += 4;
+                }
+                if (trunFlags & 0x000800) {
+                  cto = trunVersion === 1 ? dv.getInt32(p, false) : dv.getUint32(p, false);
+                  p += 4;
+                }
+                if (offset < 0 || offset + size > totalLen) {
+                  throw new Fmp4Error(`sample ${i} range [${offset}, ${offset + size}) exceeds buffer (${totalLen})`);
+                }
+                // ISO 14496-12 §8.8.3.1: bit 16 (0x00010000) is sample_is_non_sync_sample.
+                // Sync sample (keyframe) when sample_is_non_sync_sample === 0 (or sample_depends_on === 2).
+                const isNonSync = (sampleFlags & 0x00010000) !== 0;
+                const dependsOn = (sampleFlags >>> 24) & 0x03;
+                const isKeyframe = dependsOn === 2 || !isNonSync;
+
+                const ptsBig = dtsBig + BigInt(cto);
+                samples.push({
+                  trackId,
+                  dts: Number(dtsBig),
+                  pts: Number(ptsBig),
+                  dtsBig,
+                  ptsBig,
+                  duration,
+                  isKeyframe,
+                  data: bytes.subarray(offset, offset + size),
+                });
+                offset += size;
+                dtsBig += BigInt(duration);
+              }
+            }
+            trunAt += trunSize;
+          }
         }
-
-        for (let i = 0; i < count; i++) {
-          let duration = defaultDuration;
-          let size = defaultSize;
-          let sampleFlags = i === 0 && firstSampleFlags !== undefined ? firstSampleFlags : defaultFlags;
-          let cto = 0;
-
-          if (trunFlags & 0x000100) {
-            duration = dv.getUint32(p, false);
-            p += 4;
-          }
-          if (trunFlags & 0x000200) {
-            size = dv.getUint32(p, false);
-            p += 4;
-          }
-          if (trunFlags & 0x000400) {
-            sampleFlags = dv.getUint32(p, false);
-            p += 4;
-          }
-          if (trunFlags & 0x000800) {
-            cto = trunVersion === 1 ? dv.getInt32(p, false) : dv.getUint32(p, false);
-            p += 4;
-          }
-          if (offset < 0 || offset + size > bytes.byteLength) {
-            throw new Fmp4Error(`sample ${i} range [${offset}, ${offset + size}) exceeds buffer (${bytes.byteLength})`);
-          }
-          // ISO 14496-12 §8.8.3.1: bit 16 (0x00010000) is sample_is_non_sync_sample.
-          // Sync sample (keyframe) when sample_is_non_sync_sample === 0 (or sample_depends_on === 2).
-          const isNonSync = (sampleFlags & 0x00010000) !== 0;
-          const dependsOn = (sampleFlags >>> 24) & 0x03;
-          const isKeyframe = dependsOn === 2 || !isNonSync;
-
-          samples.push({
-            trackId,
-            dts,
-            pts: dts + cto,
-            duration,
-            isKeyframe,
-            data: bytes.subarray(offset, offset + size),
-          });
-          offset += size;
-          dts += duration;
-        }
+        trafAt += trafSize;
       }
     }
+    topAt += topSize;
   }
   return samples;
 }
@@ -450,9 +633,10 @@ function u32(v: number): Uint8Array {
   return b;
 }
 
-function u64(v: number): Uint8Array {
+function u64(v: number | bigint): Uint8Array {
   const b = new Uint8Array(8);
-  view(b).setBigUint64(0, BigInt(Math.max(0, Math.floor(v))), false);
+  const big = typeof v === 'bigint' ? (v < 0n ? 0n : v) : BigInt(Math.max(0, Math.floor(v)));
+  view(b).setBigUint64(0, big, false);
   return b;
 }
 
@@ -471,6 +655,8 @@ export interface AudioInitMuxSpec {
   sampleRate?: number;
   channels?: 1 | 2;
   bits?: 16 | 24;
+  /** Optional AAC `mp4a` + `esds` AudioSpecificConfig bytes (if provided, writes `mp4a` instead of `ipcm`). */
+  aacConfig?: Uint8Array;
 }
 
 /** Builds a valid ISO-BMFF fMP4 init segment (`ftyp` + `moov`) with video and/or lossless PCM audio tracks. */
@@ -548,8 +734,30 @@ export function buildInitSegment(spec: { video?: VideoInitMuxSpec; audio?: Audio
     eDv.setUint16(16, ch, false);
     eDv.setUint16(18, bits, false);
     eDv.setUint32(24, (rate << 16) >>> 0, false);
-    const pcmC = fullBox('pcmC', 0, 0, new Uint8Array([1, bits])); // little-endian + bit depth
-    const sampleEntry = box('ipcm', entryBody, pcmC);
+    let sampleEntry: Uint8Array;
+    if (spec.audio.aacConfig) {
+      const asc = spec.audio.aacConfig;
+      const dsi = new Uint8Array(2 + asc.byteLength);
+      dsi[0] = 0x05;
+      dsi[1] = asc.byteLength;
+      dsi.set(asc, 2);
+      const dcd = new Uint8Array(2 + 13 + dsi.byteLength);
+      dcd[0] = 0x04;
+      dcd[1] = 13 + dsi.byteLength;
+      dcd[2] = 0x40; // MPEG-4 Audio
+      dcd[3] = 0x15; // Audio stream
+      dcd.set(dsi, 15);
+      const esd = new Uint8Array(2 + 3 + dcd.byteLength);
+      esd[0] = 0x03;
+      esd[1] = 3 + dcd.byteLength;
+      esd[3] = 1; // ES_ID = 1
+      esd.set(dcd, 5);
+      const esds = fullBox('esds', 0, 0, esd);
+      sampleEntry = box('mp4a', entryBody, esds);
+    } else {
+      const pcmC = fullBox('pcmC', 0, 0, new Uint8Array([1, bits])); // little-endian + bit depth
+      sampleEntry = box('ipcm', entryBody, pcmC);
+    }
     const stsd = fullBox('stsd', 0, 0, u32(1), sampleEntry);
     const stbl = box('stbl', stsd, fullBox('stts', 0, 0, u32(0)), fullBox('stsc', 0, 0, u32(0)), fullBox('stsz', 0, 0, u32(0), u32(0)), fullBox('stco', 0, 0, u32(0)));
     const minf = box('minf', fullBox('smhd', 0, 0, new Uint8Array(4)), box('dinf', fullBox('dref', 0, 0, u32(1), fullBox('url ', 0, 1))), stbl);
@@ -573,7 +781,7 @@ export interface FragmentSampleSpec {
 export function buildMediaFragment(opts: {
   sequenceNumber: number;
   trackId: number;
-  baseDecodeTime: number;
+  baseDecodeTime: number | bigint;
   samples: readonly FragmentSampleSpec[];
 }): Uint8Array {
   const mfhd = fullBox('mfhd', 0, 0, u32(opts.sequenceNumber));

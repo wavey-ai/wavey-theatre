@@ -55,3 +55,44 @@ impl WasmRaptorQObjectDecoder {
         None
     }
 }
+
+/// Fast single-call batch RFC 6330 RaptorQ single-source-block decoder.
+/// Takes all collected `esis` and a tightly packed `flat_symbols` buffer of length `esis.len() * symbol_size`
+/// (each symbol zero-padded to `symbol_size`), avoiding per-symbol JS<->WASM boundary crossings.
+#[wasm_bindgen(js_name = decodeObject)]
+pub fn decode_object(
+    transfer_len: u32,
+    symbol_size: u16,
+    esis: &[u32],
+    flat_symbols: &[u8],
+) -> Option<Uint8Array> {
+    let transfer_len_usize = transfer_len as usize;
+    let sym_size = symbol_size as usize;
+    if transfer_len_usize == 0 || sym_size == 0 || esis.is_empty() {
+        return None;
+    }
+    let expected = esis.len().checked_mul(sym_size)?;
+    if flat_symbols.len() < expected {
+        return None;
+    }
+    let config = ObjectTransmissionInformation::new(
+        u64::from(transfer_len),
+        symbol_size,
+        1,
+        1,
+        8,
+    );
+    let mut decoder = SourceBlockDecoder::new(0, &config, u64::from(transfer_len));
+    let packets = esis.iter().enumerate().map(|(i, &esi)| {
+        let start = i * sym_size;
+        EncodingPacket::new(
+            PayloadId::new(0, esi),
+            flat_symbols[start..start + sym_size].to_vec(),
+        )
+    });
+    if let Some(mut out) = decoder.decode(packets) {
+        out.truncate(transfer_len_usize);
+        return Some(Uint8Array::from(out.as_slice()));
+    }
+    None
+}

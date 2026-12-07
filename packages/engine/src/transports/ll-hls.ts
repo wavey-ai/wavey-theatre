@@ -9,7 +9,7 @@
 
 import { AudioSampleFormat } from '../aep1';
 import { AbrController, type AbrConfig } from '../abr';
-import { demuxFmp4Fragments, parseInitSegment, type ParsedInitSegment } from '../fmp4';
+import { demuxFmp4Fragments, parseInitSegment, ptsToSamples, ptsToUs, type ParsedInitSegment } from '../fmp4';
 import { isFrameHeaderV2, isRawFlacFrame, parseFrameHeaderV2Stream, splitRawFlacFrames } from '../soundkit-v2';
 import type { AbrTelemetry, AbrVariantInfo, CodecKind } from '../types';
 import type { EncodedVideoUnit } from '../video/video-player';
@@ -293,6 +293,8 @@ export interface CustomLlHlsConfig {
   tailParts?: number;
   /** Optional ABR controller tuning for multivariant master playlists. */
   abr?: AbrConfig;
+  /** Optional measured edge RTT in ms (used to size stateless blocking-part window and per-slot timeout). */
+  edgeRttMs?: number;
   sink: TransportSink;
   fetchImpl?: typeof fetch;
   maxRetries?: number;
@@ -305,8 +307,9 @@ export class CustomLlHlsLane implements MediaTransport {
   private readonly cfg: CustomLlHlsConfig;
   private readonly fetchFn: typeof fetch;
   private readonly now: () => number;
-  private readonly masterUrl: string;
+  private masterUrl: string;
   private mediaPlaylistUrl: string;
+  private clockOffsetMs = 0;
   private abr: AbrController | undefined;
   private abort = new AbortController();
   private loopAbort = new AbortController();
@@ -401,10 +404,6 @@ export class CustomLlHlsLane implements MediaTransport {
     this.dvrBehindSec = 0;
     this.reportServerDvrWindow(playlist);
     const playlistUrl = this.mediaPlaylistUrl;
-    if (playlist.mapUri) {
-      await this.ensureInitSegment(playlist.mapUri, signal);
-      if (this.stopped || gen !== this.loopGen) return;
-    }
 
     const parts = playlist.parts;
     this.lastPartTargetS = playlist.partTargetS;
@@ -414,27 +413,7 @@ export class CustomLlHlsLane implements MediaTransport {
       (this.cfg.mode !== 'parts' && playlist.partTargetS <= 0.005 && !playlist.mapUri);
     this.lastUseTail = useTail;
 
-    if (useTail) {
-      // Extract real part sequence number from the latest part URI (e.g. part97240.bin -> 97240).
-      // For fMP4 video streams, snap to one part before the newest keyframe (INDEPENDENT=YES) so video decodes immediately!
-      let anchorPart = parts[parts.length - 1];
-      if (playlist.mapUri) {
-        for (let i = parts.length - 1; i >= Math.max(0, parts.length - 30); i--) {
-          if (parts[i]!.independent) {
-            anchorPart = parts[i];
-            break;
-          }
-        }
-      }
-      const seqMatch = anchorPart?.uri.match(/part(\d+)\./);
-      const seqNum = seqMatch ? Number(seqMatch[1]) : null;
-      this.tailSeq = seqNum !== null ? (playlist.mapUri && seqNum > 0 ? seqNum - 1 : seqNum) : null;
-      void this.tailLoop(playlist.partTargetS, gen, signal, playlistUrl, this.initSegment);
-    } else {
-      // If the server exposes sequential blocking part URLs (e.g. part97240.mp4?t=...)
-      // with RFC 8216bis blocking support, pipeline blocking GET part<seq>.mp4 directly
-      // ahead of the live edge with ZERO per-part playlist reloads (0.5 RTT one-way delivery,
-      // independent HTTP/3 QUIC streams per part, 100% stateless)!
+    if (!useTail) {
       let startIdx = Math.max(0, parts.length - 2);
       const lookback = playlist.mapUri ? 30 : 8;
       for (let i = parts.length - 1; i >= Math.max(0, parts.length - lookback); i--) {
@@ -447,6 +426,8 @@ export class CustomLlHlsLane implements MediaTransport {
       const latestPart = parts[parts.length - 1];
       const seqMatch = anchor?.uri.match(/^(.*part)(\d+)(\.[a-z0-9]+.*)$/i);
       if (seqMatch && (playlist.canBlockReload || playlist.preloadHint)) {
+        // Launch init.mp4 in parallel with the initial blocking-parts window to cut 1 full RTT off TTFF!
+        const initPromise = playlist.mapUri ? this.ensureInitSegment(playlist.mapUri, signal) : undefined;
         const startSeq = Number(seqMatch[2]);
         const latestMatch = latestPart?.uri.match(/part(\d+)\./i);
         const liveHeadSeq = latestMatch ? Number(latestMatch[1]) : startSeq;
@@ -462,8 +443,14 @@ export class CustomLlHlsLane implements MediaTransport {
           signal,
           playlistUrl,
           this.initSegment,
+          initPromise,
         );
         return;
+      }
+
+      if (playlist.mapUri) {
+        await this.ensureInitSegment(playlist.mapUri, signal);
+        if (this.stopped || gen !== this.loopGen) return;
       }
 
       const initialBatch = parts.slice(startIdx);
@@ -474,7 +461,29 @@ export class CustomLlHlsLane implements MediaTransport {
       if (!this.stopped && gen === this.loopGen) {
         void this.partsLoop(gen, signal);
       }
+      return;
     }
+
+    if (playlist.mapUri) {
+      await this.ensureInitSegment(playlist.mapUri, signal);
+      if (this.stopped || gen !== this.loopGen) return;
+    }
+
+    // Extract real part sequence number from the latest part URI (e.g. part97240.bin -> 97240).
+    // For fMP4 video streams, snap to one part before the newest keyframe (INDEPENDENT=YES) so video decodes immediately!
+    let anchorPart = parts[parts.length - 1];
+    if (playlist.mapUri) {
+      for (let i = parts.length - 1; i >= Math.max(0, parts.length - 30); i--) {
+        if (parts[i]!.independent) {
+          anchorPart = parts[i];
+          break;
+        }
+      }
+    }
+    const seqMatch = anchorPart?.uri.match(/part(\d+)\./);
+    const seqNum = seqMatch ? Number(seqMatch[1]) : null;
+    this.tailSeq = seqNum !== null ? (playlist.mapUri && seqNum > 0 ? seqNum - 1 : seqNum) : null;
+    void this.tailLoop(playlist.partTargetS, gen, signal, playlistUrl, this.initSegment);
   }
 
   /** Switches manual ABR variant (index in AbrController's ascending list) or restores Auto (null). */
@@ -633,7 +642,7 @@ export class CustomLlHlsLane implements MediaTransport {
           const segUrl = resolvePartUrl(this.mediaPlaylistUrl, seg.uri);
           const res = await this.fetchFn(segUrl, { signal });
           if (res.status === 410 || res.status === 429) {
-            this.handleEdgeControlStatus(res);
+            this.handleEdgeControlStatus(res, false);
             return;
           }
           if (!res.ok) {
@@ -680,11 +689,17 @@ export class CustomLlHlsLane implements MediaTransport {
     signal: AbortSignal,
     playlistUrl: string,
     pinnedInit: ParsedInitSegment | undefined,
+    pendingInitPromise?: Promise<void>,
   ): Promise<void> {
-    const WINDOW = 8;
+    const rttMs = this.cfg.edgeRttMs && this.cfg.edgeRttMs > 0 ? this.cfg.edgeRttMs : 50;
+    const partMs = Math.max(10, partTargetS * 1000);
+    const WINDOW = Math.max(8, Math.min(20, Math.ceil((rttMs * 1.6 + 120) / partMs)));
+    const slotTimeoutMs = Math.max(800, rttMs * 4);
     let prefix = uriPrefix;
     let suffix = uriSuffix;
     let initSeg = pinnedInit;
+    let initPromise = pendingInitPromise;
+    let initReady = !initPromise;
     let nextEmitSeq = startSeq;
     let nextLaunchSeq = startSeq;
     // Decode video from the preceding keyframe so H.264 reference frames stay intact,
@@ -693,11 +708,26 @@ export class CustomLlHlsLane implements MediaTransport {
     let caughtUpAudio = !initSeg?.video;
     let audioStartSeq = initSeg?.video ? Math.max(startSeq, liveHeadSeq - 2) : startSeq;
     let retries = 0;
+    let consecutiveTimeouts = 0;
     const maxRetries = this.cfg.maxRetries ?? 4;
 
+    // Prevent unhandled rejection if loop aborts before initPromise is awaited
+    initPromise?.catch(() => undefined);
+
+    type SlotResult =
+      | {
+          res: Response;
+          bytes: Uint8Array | null;
+          tReqWall: number;
+          tHeadersWall: number;
+          tHeadersPerf: number;
+          bodyMs: number;
+        }
+      | { timedOut: true }
+      | { err: unknown };
     type Slot = {
       ctrl: AbortController;
-      promise: Promise<{ res: Response; tHeadersWall: number; tHeadersPerf: number } | { err: unknown }>;
+      promise: Promise<SlotResult>;
     };
     const inflight = new Map<number, Slot>();
 
@@ -711,14 +741,33 @@ export class CustomLlHlsLane implements MediaTransport {
     const launch = (seq: number) => {
       if (inflight.has(seq) || this.stopped || signal.aborted || gen !== this.loopGen) return;
       const ctrl = new AbortController();
+      let timedOut = false;
       const onAbort = () => ctrl.abort();
       if (signal.aborted) ctrl.abort();
       else signal.addEventListener('abort', onAbort, { once: true });
+      const aheadParts = Math.max(0, seq - nextEmitSeq);
+      const deadlineMs = Math.round(aheadParts * partMs) + slotTimeoutMs;
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        ctrl.abort();
+      }, deadlineMs);
       const partUrl = resolvePartUrl(playlistUrl, `${prefix}${seq}${suffix}`);
-      const promise = this.fetchFn(partUrl, { signal: ctrl.signal })
-        .then((res) => ({ res, tHeadersWall: Date.now(), tHeadersPerf: this.now() }))
-        .catch((err: unknown) => ({ err }))
+      const tReqWall = Date.now();
+      const promise: Promise<SlotResult> = this.fetchFn(partUrl, { signal: ctrl.signal })
+        .then(async (res): Promise<SlotResult> => {
+          const tHeadersWall = Date.now();
+          const tHeadersPerf = this.now();
+          if (!res.ok) {
+            return { res, bytes: null, tReqWall, tHeadersWall, tHeadersPerf, bodyMs: 1 };
+          }
+          // Stream response body concurrently inside launch() instead of serializing at nextEmitSeq!
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          const bodyMs = Math.max(1, this.now() - tHeadersPerf);
+          return { res, bytes, tReqWall, tHeadersWall, tHeadersPerf, bodyMs };
+        })
+        .catch((err: unknown): SlotResult => (timedOut ? { timedOut: true } : { err }))
         .finally(() => {
+          clearTimeout(timeoutId);
           signal.removeEventListener('abort', onAbort);
         });
       inflight.set(seq, { ctrl, promise });
@@ -739,6 +788,8 @@ export class CustomLlHlsLane implements MediaTransport {
       if (pl.mapUri) {
         await this.ensureInitSegment(pl.mapUri, signal);
         initSeg = this.initSegment;
+        initPromise = undefined;
+        initReady = true;
       }
       if (pl.parts.length === 0) return false;
       let idx = pl.parts.length - 1;
@@ -774,7 +825,7 @@ export class CustomLlHlsLane implements MediaTransport {
       while (!this.stopped && !signal.aborted && gen === this.loopGen) {
         if (this.resyncPending) {
           this.resyncPending = false;
-          await reanchorFromPlaylist();
+          await reanchorFromPlaylist().catch(() => undefined);
           fillWindow();
           continue;
         }
@@ -785,12 +836,36 @@ export class CustomLlHlsLane implements MediaTransport {
           launch(seq);
           continue;
         }
-        const settled = await slot.promise;
+        // Enforce strict per-slot head-of-line timeout so 1 stalled request never freezes playback forever!
+        let headTimeoutId: ReturnType<typeof setTimeout> | undefined;
+        const settled = await Promise.race<SlotResult>([
+          slot.promise,
+          new Promise<SlotResult>((resolve) => {
+            headTimeoutId = setTimeout(() => {
+              slot.ctrl.abort();
+              resolve({ timedOut: true });
+            }, slotTimeoutMs);
+          }),
+        ]);
+        if (headTimeoutId !== undefined) clearTimeout(headTimeoutId);
         inflight.delete(seq);
         if (this.stopped || signal.aborted || gen !== this.loopGen) return;
         if (this.resyncPending) {
           this.resyncPending = false;
-          await reanchorFromPlaylist();
+          await reanchorFromPlaylist().catch(() => undefined);
+          fillWindow();
+          continue;
+        }
+
+        if ('timedOut' in settled) {
+          consecutiveTimeouts += 1;
+          this.cfg.sink.onLoss(1);
+          if (consecutiveTimeouts > maxRetries) {
+            consecutiveTimeouts = 0;
+            await reanchorFromPlaylist().catch(() => undefined);
+          } else {
+            nextEmitSeq += 1;
+          }
           fillWindow();
           continue;
         }
@@ -812,9 +887,10 @@ export class CustomLlHlsLane implements MediaTransport {
           continue;
         }
 
-        const { res, tHeadersWall, tHeadersPerf } = settled;
+        const { res, bytes, tReqWall, tHeadersWall, bodyMs } = settled;
+        this.observeClockOffset(res, tReqWall, tHeadersWall);
         if (res.status === 410 || res.status === 429) {
-          this.handleEdgeControlStatus(res);
+          this.handleEdgeControlStatus(res, false);
           return;
         }
         if (res.status === 404 || res.status === 503) {
@@ -834,7 +910,7 @@ export class CustomLlHlsLane implements MediaTransport {
           fillWindow();
           continue;
         }
-        if (!res.ok) {
+        if (!res.ok || !bytes) {
           nextEmitSeq += 1;
           this.cfg.sink.onLoss(1);
           fillWindow();
@@ -842,17 +918,38 @@ export class CustomLlHlsLane implements MediaTransport {
         }
 
         retries = 0;
-        const availUs = res.headers.get('x-needletail-cache-available-unix-us');
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        if (this.stopped || signal.aborted || gen !== this.loopGen) return;
-        const bodyMs = Math.max(1, this.now() - tHeadersPerf);
-        const availMs = availUs !== null && Number.isFinite(Number(availUs)) ? Number(availUs) / 1000 : null;
+        consecutiveTimeouts = 0;
+
+        // Await parallel init.mp4 right before first emitMediaBytes so init + part0 overlap in 1 RTT!
+        if (!initReady && initPromise) {
+          try {
+            await initPromise;
+          } catch (initErr) {
+            if (this.stopped || signal.aborted || gen !== this.loopGen) return;
+            this.stop();
+            this.cfg.sink.onFailure({
+              kind: 'media',
+              message: `Init MAP fetch failed: ${initErr instanceof Error ? initErr.message : String(initErr)}`,
+              recoverable: false,
+            });
+            return;
+          }
+          if (this.stopped || signal.aborted || gen !== this.loopGen) return;
+          initSeg = this.initSegment;
+          initPromise = undefined;
+          initReady = true;
+          caughtUpAudio = !initSeg?.video;
+          audioStartSeq = initSeg?.video ? Math.max(startSeq, liveHeadSeq - 2) : startSeq;
+        }
+
+        const serverPubMs = this.extractServerPubMs(res);
+        const wallCorr = tHeadersWall + this.clockOffsetMs;
         const pubMs =
-          availMs !== null && Math.abs(tHeadersWall - availMs) < 60_000
-            ? availMs
+          serverPubMs !== null && Math.abs(wallCorr - serverPubMs) < 60_000
+            ? serverPubMs
             : tHeadersWall;
         if (!caughtUpAudio) {
-          const partAgeMs = availMs !== null ? tHeadersWall - availMs : 0;
+          const partAgeMs = serverPubMs !== null ? wallCorr - serverPubMs : 0;
           if (seq >= audioStartSeq && partAgeMs <= 260) {
             caughtUpAudio = true;
           }
@@ -878,9 +975,13 @@ export class CustomLlHlsLane implements MediaTransport {
               estimatedBps: decision.estimatedBps,
               reason: decision.reason,
             });
-            const nextPl = await this.fetchPlaylist(nextUrl, nextLoop.signal);
-            if (!this.stopped && nextLoop.gen === this.loopGen) {
-              await this.startLiveFromPlaylist(nextPl, nextLoop);
+            try {
+              const nextPl = await this.fetchPlaylist(nextUrl, nextLoop.signal);
+              if (!this.stopped && nextLoop.gen === this.loopGen) {
+                await this.startLiveFromPlaylist(nextPl, nextLoop);
+              }
+            } catch {
+              // Handled cleanly if aborted or draining
             }
             return;
           }
@@ -941,16 +1042,27 @@ export class CustomLlHlsLane implements MediaTransport {
             const hintUrl = resolvePartUrl(this.mediaPlaylistUrl, playlist.preloadHint.uri);
             const tReqWall = Date.now();
             const res = await this.fetchFn(hintUrl, { signal });
+            const tResWall = Date.now();
+            this.observeClockOffset(res, tReqWall, tResWall);
+            if (res.status === 410 || res.status === 429) {
+              this.handleEdgeControlStatus(res, false);
+              return;
+            }
             if (res.ok) {
-              const availUs = res.headers.get('x-needletail-cache-available-unix-us');
+              const serverPubMs = this.extractServerPubMs(res);
               const bytes = new Uint8Array(await res.arrayBuffer());
-              const availMs = availUs !== null && Number.isFinite(Number(availUs)) ? Number(availUs) / 1000 : null;
+              const wallCorr = tResWall + this.clockOffsetMs;
               const pubMs =
-                availMs !== null && Math.abs(tReqWall - availMs) < 60_000
-                  ? availMs
-                  : tReqWall;
+                serverPubMs !== null && Math.abs(wallCorr - serverPubMs) < 60_000
+                  ? serverPubMs
+                  : tResWall;
               this.emitMediaBytes(bytes, 0, pubMs);
-              if (this.cursor) this.cursor = { msn: this.cursor.msn, part: this.cursor.part + 1 };
+              if (this.cursor) {
+                const rolled = playlist.segments.some((s) => s.msn === this.cursor!.msn);
+                this.cursor = rolled
+                  ? { msn: this.cursor.msn + 1, part: 1 }
+                  : { msn: this.cursor.msn, part: this.cursor.part + 1 };
+              }
               continue;
             }
           }
@@ -1017,6 +1129,7 @@ export class CustomLlHlsLane implements MediaTransport {
     };
     let prefetch: PrefetchEntry | null = null;
     let highRttStreak = 0;
+    let caughtUpAudio = !pinnedInit?.video;
 
     const cancelPrefetch = () => {
       if (prefetch) {
@@ -1045,6 +1158,7 @@ export class CustomLlHlsLane implements MediaTransport {
           if (this.resyncPending) {
             this.resyncPending = false;
             after = null;
+            caughtUpAudio = !pinnedInit?.video;
             cancelPrefetch();
           }
 
@@ -1070,10 +1184,12 @@ export class CustomLlHlsLane implements MediaTransport {
           }
 
           const res = await active.promise;
+          const tResWall = Date.now();
+          this.observeClockOffset(res, active.tReq, tResWall);
           if (this.stopped || signal.aborted || gen !== this.loopGen) return;
           if (res.status === 410 || res.status === 429) {
             cancelPrefetch();
-            this.handleEdgeControlStatus(res);
+            this.handleEdgeControlStatus(res, false);
             return;
           }
           if (!res.ok) throw new Error(`/tail HTTP ${res.status}`);
@@ -1097,11 +1213,12 @@ export class CustomLlHlsLane implements MediaTransport {
               this.cfg.sink.onLoss(seqStart - after - 1);
             }
           }
-          const availUs = res.headers.get('x-needletail-cache-available-unix-us');
+          const serverPubMs = this.extractServerPubMs(res);
           const batchMs = Math.round(active.batch * partMs);
+          const wallCorr = tResWall + this.clockOffsetMs;
           const publishedMs =
-            availUs !== null && Number.isFinite(Number(availUs))
-              ? Number(availUs) / 1000
+            serverPubMs !== null && Math.abs(wallCorr - serverPubMs) < 60_000
+              ? serverPubMs
               : active.tReq - batchMs;
 
           const tBody = this.now();
@@ -1121,7 +1238,11 @@ export class CustomLlHlsLane implements MediaTransport {
           } else if (highRttStreak > 0 && elapsedMs < batchMs * 0.85) {
             highRttStreak -= 1;
           }
-          this.emitMediaBytes(bytes, 0, publishedMs, pinnedInit);
+          if (!caughtUpAudio) {
+            const partAgeMs = serverPubMs !== null && Math.abs(wallCorr - serverPubMs) < 60_000 ? wallCorr - serverPubMs : 0;
+            if (partAgeMs <= 260) caughtUpAudio = true;
+          }
+          this.emitMediaBytes(bytes, 0, publishedMs, pinnedInit, !caughtUpAudio);
           if (seqEnd !== null && Number.isFinite(seqEnd)) {
             if (prefetch && prefetch.expectedAfter !== seqEnd) {
               cancelPrefetch();
@@ -1195,29 +1316,42 @@ export class CustomLlHlsLane implements MediaTransport {
   ): Promise<'stopped' | 'unsupported' | number> {
     let after = initialAfter;
     let consecutiveErrors = 0;
+    let caughtUpAudio = !pinnedInit?.video;
 
     while (!this.stopped && !signal.aborted && gen === this.loopGen) {
       if (this.resyncPending) {
         this.resyncPending = false;
         after = null;
+        caughtUpAudio = !pinnedInit?.video;
       }
       // Anchor live head sequence with one fast single-part `/tail?parts=1` fetch when needed.
       if (after === null) {
         try {
           const headUrl = buildNeedletailTailUrl(playlistUrl, null, 1);
+          const tReqHead = Date.now();
           const headRes = await this.fetchFn(headUrl, { signal });
+          const tResHead = Date.now();
+          this.observeClockOffset(headRes, tReqHead, tResHead);
           if (this.stopped || signal.aborted || gen !== this.loopGen) return 'stopped';
           if (headRes.status === 410 || headRes.status === 429) {
-            this.handleEdgeControlStatus(headRes);
+            this.handleEdgeControlStatus(headRes, false);
             return 'stopped';
           }
           if (!headRes.ok || headRes.status === 204) return 'unsupported';
           const seqEndH = headRes.headers.get('x-sequence-end') ?? headRes.headers.get('x-sequence');
-          const availUsH = headRes.headers.get('x-needletail-cache-available-unix-us');
+          const serverPubMs = this.extractServerPubMs(headRes);
           const headBytes = new Uint8Array(await headRes.arrayBuffer());
           if (this.stopped || signal.aborted || gen !== this.loopGen) return 'stopped';
-          const pubMs = availUsH !== null && Number.isFinite(Number(availUsH)) ? Number(availUsH) / 1000 : Date.now() - partMs;
-          if (headBytes.byteLength > 0) this.emitMediaBytes(headBytes, 0, pubMs, pinnedInit);
+          const wallCorr = tResHead + this.clockOffsetMs;
+          const pubMs =
+            serverPubMs !== null && Math.abs(wallCorr - serverPubMs) < 60_000
+              ? serverPubMs
+              : Date.now() - partMs;
+          if (!caughtUpAudio) {
+            const ageMs = serverPubMs !== null && Math.abs(wallCorr - serverPubMs) < 60_000 ? wallCorr - serverPubMs : 0;
+            if (ageMs <= 260) caughtUpAudio = true;
+          }
+          if (headBytes.byteLength > 0) this.emitMediaBytes(headBytes, 0, pubMs, pinnedInit, !caughtUpAudio);
           if (seqEndH !== null && Number.isFinite(Number(seqEndH))) {
             after = Number(seqEndH);
           } else {
@@ -1236,10 +1370,12 @@ export class CustomLlHlsLane implements MediaTransport {
       signal.addEventListener('abort', onParentAbort, { once: true });
 
       try {
+        const tReqStream = Date.now();
         const res = await this.fetchFn(streamUrl, { signal: reqCtrl.signal });
+        this.observeClockOffset(res, tReqStream, Date.now());
         if (this.stopped || signal.aborted || gen !== this.loopGen) return 'stopped';
         if (res.status === 410 || res.status === 429) {
-          this.handleEdgeControlStatus(res);
+          this.handleEdgeControlStatus(res, false);
           return 'stopped';
         }
         if (res.status === 404 || res.status === 405 || res.status === 400 || !res.body) {
@@ -1249,10 +1385,14 @@ export class CustomLlHlsLane implements MediaTransport {
 
         consecutiveErrors = 0;
         const reader = res.body.getReader();
-        let buf = new Uint8Array(0);
+        // O(N) reusable growable sliding buffer (eliminates O(N^2) per-chunk allocations on 4K keyframes).
+        let ringBuf = new Uint8Array(256 * 1024);
+        let readOff = 0;
+        let writeOff = 0;
         let abrWindowBytes = 0;
         let abrWindowStart = this.now();
         let abrWindowFrames = 0;
+        let framesInStream = 0;
 
         try {
           while (!this.stopped && !signal.aborted && gen === this.loopGen) {
@@ -1264,20 +1404,33 @@ export class CustomLlHlsLane implements MediaTransport {
             if (done || !value) break;
             if (this.stopped || signal.aborted || gen !== this.loopGen) return 'stopped';
 
-            const merged = new Uint8Array(buf.byteLength + value.byteLength);
-            merged.set(buf, 0);
-            merged.set(value, buf.byteLength);
-            buf = merged;
+            const unread = writeOff - readOff;
+            const needed = unread + value.byteLength;
+            if (needed > ringBuf.byteLength) {
+              let nextCap = ringBuf.byteLength * 2;
+              while (nextCap < needed) nextCap *= 2;
+              const grown = new Uint8Array(nextCap);
+              if (unread > 0) grown.set(ringBuf.subarray(readOff, writeOff), 0);
+              ringBuf = grown;
+              readOff = 0;
+              writeOff = unread;
+            } else if (writeOff + value.byteLength > ringBuf.byteLength) {
+              if (unread > 0) ringBuf.copyWithin(0, readOff, writeOff);
+              readOff = 0;
+              writeOff = unread;
+            }
+            ringBuf.set(value, writeOff);
+            writeOff += value.byteLength;
 
-            while (buf.byteLength >= 4) {
-              const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+            while (writeOff - readOff >= 4) {
+              const dv = new DataView(ringBuf.buffer, ringBuf.byteOffset + readOff, writeOff - readOff);
               const frameLen = dv.getUint32(0, false);
               if (frameLen < 8 || frameLen > 32 * 1024 * 1024) {
                 throw new Error(`Invalid tail-bundle-stream frame length ${frameLen}`);
               }
-              if (buf.byteLength < 4 + frameLen) break;
-              const bundle = buf.subarray(4, 4 + frameLen);
-              buf = buf.subarray(4 + frameLen);
+              if (writeOff - readOff < 4 + frameLen) break;
+              const bundle = ringBuf.subarray(readOff + 4, readOff + 4 + frameLen);
+              readOff += 4 + frameLen;
 
               // Validate NTB1 magic (0x4E 0x54 0x42 0x31)
               if (bundle[0] !== 0x4e || bundle[1] !== 0x54 || bundle[2] !== 0x42 || bundle[3] !== 0x31) {
@@ -1294,18 +1447,30 @@ export class CustomLlHlsLane implements MediaTransport {
                 const payloadLen = bdv.getUint32(off + 32, false);
                 off += 36;
                 if (off + payloadLen > bundle.byteLength) break;
-                const payload = bundle.subarray(off, off + payloadLen);
+                // Single O(payloadLen) slice so reused ringBuf never overwrites emitted backCache/WebCodecs data.
+                const payload = bundle.slice(off, off + payloadLen);
                 off += payloadLen;
 
                 if (after !== null && startSeq > after + 1) {
                   this.cfg.sink.onLoss(startSeq - after - 1);
                 }
-                const publishedMs = availUs > 0 ? availUs / 1000 : Date.now() - partMs;
-                this.emitMediaBytes(payload, 0, publishedMs, pinnedInit);
+                const availMs = availUs > 0 ? availUs / 1000 : null;
+                const wallCorr = Date.now() + this.clockOffsetMs;
+                const publishedMs = availMs !== null ? availMs : Date.now() - partMs;
+                if (!caughtUpAudio) {
+                  const partAgeMs = availMs !== null && Math.abs(wallCorr - availMs) < 60_000 ? wallCorr - availMs : 0;
+                  if (partAgeMs <= 260) caughtUpAudio = true;
+                }
+                this.emitMediaBytes(payload, 0, publishedMs, pinnedInit, !caughtUpAudio);
                 after = endSeq;
                 abrWindowBytes += payload.byteLength;
                 abrWindowFrames += 1;
+                framesInStream += 1;
               }
+            }
+            if (readOff === writeOff) {
+              readOff = 0;
+              writeOff = 0;
             }
 
             // Smooth 1.2s ABR window observation on persistent push streams:
@@ -1354,6 +1519,10 @@ export class CustomLlHlsLane implements MediaTransport {
         } finally {
           reader.releaseLock();
         }
+        // Prevent hot microtask reconnect loops if the upstream closes a push stream cleanly.
+        if (!this.stopped && !signal.aborted && gen === this.loopGen && !this.resyncPending) {
+          await sleepMs(framesInStream > 0 ? 25 : 150, signal).catch(() => undefined);
+        }
       } catch {
         if (this.stopped || signal.aborted || gen !== this.loopGen) return 'stopped';
         consecutiveErrors += 1;
@@ -1368,24 +1537,70 @@ export class CustomLlHlsLane implements MediaTransport {
     return 'stopped';
   }
 
-  private handleEdgeControlStatus(res: Response): void {
+  private extractServerPubMs(res: Response): number | null {
+    const pubUsRaw = res.headers.get('x-needletail-published-unix-us');
+    if (pubUsRaw !== null) {
+      const v = Number(pubUsRaw);
+      if (Number.isFinite(v) && v > 0) return v / 1000;
+    }
+    const availUsRaw = res.headers.get('x-needletail-cache-available-unix-us');
+    if (availUsRaw !== null) {
+      const v = Number(availUsRaw);
+      if (Number.isFinite(v) && v > 0) return v / 1000;
+    }
+    return null;
+  }
+
+  private observeClockOffset(res: Response, tReqWall: number, tResWall: number): void {
+    const replyUsRaw = res.headers.get('x-needletail-reply-unix-us');
+    if (replyUsRaw === null) return;
+    const replyUs = Number(replyUsRaw);
+    if (!Number.isFinite(replyUs) || replyUs <= 0) return;
+    const replyMs = replyUs / 1000;
+    const offsetMs = replyMs - (tReqWall + tResWall) / 2;
+    if (Math.abs(offsetMs) < 3_600_000) {
+      this.clockOffsetMs = this.clockOffsetMs === 0 ? offsetMs : this.clockOffsetMs * 0.7 + offsetMs * 0.3;
+      this.cfg.sink.onClockOffset?.(offsetMs);
+    }
+  }
+
+  private handleEdgeControlStatus(res: Response, shouldThrow = false): void {
     const alternates = parseAlternatesHeader(res.headers);
     if (res.status === 410) {
+      this.stop();
       this.cfg.sink.onFailure({ kind: 'drain', message: 'Edge draining (HTTP 410)', status: 410, alternates, recoverable: false });
-      throw new Error('Edge draining');
+      if (shouldThrow) throw new Error('Edge draining');
+      return;
     }
     if (res.status === 429) {
+      this.stop();
       this.cfg.sink.onFailure({ kind: 'overload', message: 'Edge overloaded (HTTP 429)', status: 429, alternates, recoverable: false });
-      throw new Error('Edge overloaded');
+      if (shouldThrow) throw new Error('Edge overloaded');
     }
   }
 
   private async fetchPlaylist(url: string, signal: AbortSignal = this.abort.signal): Promise<ParsedMediaPlaylist> {
     let lastStatus = 0;
     for (let attempt = 0; attempt < 5; attempt++) {
+      const tReqWall = Date.now();
       const res = await this.fetchFn(url, { signal });
-      if (res.status === 410 || res.status === 429) this.handleEdgeControlStatus(res);
-      if (res.ok) return parseMediaPlaylist(await res.text());
+      this.observeClockOffset(res, tReqWall, Date.now());
+      if (res.status === 410 || res.status === 429) this.handleEdgeControlStatus(res, true);
+      if (res.ok) {
+        if (res.redirected && res.url) {
+          try {
+            const cleanRedirect = new URL(res.url);
+            cleanRedirect.searchParams.delete('_HLS_msn');
+            cleanRedirect.searchParams.delete('_HLS_part');
+            const cleanStr = cleanRedirect.toString();
+            if (url === this.masterUrl) this.masterUrl = cleanStr;
+            this.mediaPlaylistUrl = cleanStr;
+          } catch {
+            this.mediaPlaylistUrl = res.url;
+          }
+        }
+        return parseMediaPlaylist(await res.text());
+      }
       lastStatus = res.status;
       // Cold edge demand subscription takes ~20-120 ms on first request
       if ((res.status === 404 || res.status === 503) && attempt < 4) {
@@ -1432,21 +1647,26 @@ export class CustomLlHlsLane implements MediaTransport {
       inflight.delete(i);
       if (!settled) continue;
       const { res, tStart, tReqWall } = settled;
-      if (res.status === 410 || res.status === 429) this.handleEdgeControlStatus(res);
+      const tResWall = Date.now();
+      this.observeClockOffset(res, tReqWall, tResWall);
+      if (res.status === 410 || res.status === 429) {
+        this.handleEdgeControlStatus(res, false);
+        return;
+      }
       if (!res.ok) {
         this.cfg.sink.onLoss(1);
         continue;
       }
-      const availUs = res.headers.get('x-needletail-cache-available-unix-us');
+      const serverPubMs = this.extractServerPubMs(res);
       const buf = new Uint8Array(await res.arrayBuffer());
       const dlMs = Math.max(1, this.now() - tStart);
       const behindMs = Math.round(Math.max(0, parts.length - 1 - i) * (p.durationS || partTargetS) * 1000);
-      const availMs = availUs !== null && Number.isFinite(Number(availUs)) ? Number(availUs) / 1000 : null;
+      const wallCorr = tResWall + this.clockOffsetMs;
       const playlistPubMs =
-        p.publishedMs !== undefined && Math.abs(tReqWall - p.publishedMs) < 60_000 ? p.publishedMs : null;
+        p.publishedMs !== undefined && Math.abs(wallCorr - p.publishedMs) < 60_000 ? p.publishedMs : null;
       const pubMs =
-        availMs !== null && Math.abs(tReqWall - availMs) < 60_000
-          ? availMs
+        serverPubMs !== null && Math.abs(wallCorr - serverPubMs) < 60_000
+          ? serverPubMs
           : (playlistPubMs ?? tReqWall - behindMs);
       this.emitMediaBytes(buf, behindMs, pubMs);
 
@@ -1496,7 +1716,7 @@ export class CustomLlHlsLane implements MediaTransport {
         allVideo.push({
           codec: vTrack.codec,
           isKeyframe: s.isKeyframe,
-          ptsUs: Math.round((s.pts * 1_000_000) / vTrack.timescale),
+          ptsUs: ptsToUs(s.ptsBig, vTrack.timescale),
           durationUs: Math.round((s.duration * 1_000_000) / vTrack.timescale),
           width: vTrack.width,
           height: vTrack.height,
@@ -1515,7 +1735,8 @@ export class CustomLlHlsLane implements MediaTransport {
           channels: aTrack.channels,
           frames,
           ...(aTrack.pcmFormat !== undefined ? { pcmFormat: aTrack.pcmFormat } : {}),
-          ptsSamples: Math.round((s.pts * aTrack.sampleRate) / aTrack.timescale),
+          ...(aTrack.audioConfig ? { audioConfig: aTrack.audioConfig } : {}),
+          ptsSamples: ptsToSamples(s.ptsBig, aTrack.sampleRate, aTrack.timescale),
           ...(publishedMs !== undefined ? { publishedMs } : {}),
         });
       }
@@ -1567,7 +1788,7 @@ export class CustomLlHlsLane implements MediaTransport {
 
       for (const s of samples) {
         if (vTrack && s.trackId === vTrack.trackId) {
-          const ptsUs = Math.round((s.pts * 1_000_000) / vTrack.timescale);
+          const ptsUs = ptsToUs(s.ptsBig, vTrack.timescale);
           const durationUs = Math.round((s.duration * 1_000_000) / vTrack.timescale);
           videoUnits.push({
             codec: vTrack.codec,
@@ -1584,7 +1805,7 @@ export class CustomLlHlsLane implements MediaTransport {
             aTrack.codec === 'pcm'
               ? Math.floor(s.data.byteLength / (aTrack.channels * (aTrack.pcmFormat === AudioSampleFormat.S16Le ? 2 : aTrack.pcmFormat === AudioSampleFormat.S32Le ? 4 : 3)))
               : Math.max(1, Math.round((s.duration * aTrack.sampleRate) / aTrack.timescale));
-          const ptsSamples = Math.round((s.pts * aTrack.sampleRate) / aTrack.timescale);
+          const ptsSamples = ptsToSamples(s.ptsBig, aTrack.sampleRate, aTrack.timescale);
           audioUnits.push({
             codec: aTrack.codec,
             data: s.data,
@@ -1592,6 +1813,7 @@ export class CustomLlHlsLane implements MediaTransport {
             channels: aTrack.channels,
             frames,
             ...(aTrack.pcmFormat !== undefined ? { pcmFormat: aTrack.pcmFormat } : {}),
+            ...(aTrack.audioConfig ? { audioConfig: aTrack.audioConfig } : {}),
             ptsSamples,
             ...(publishedMs !== undefined ? { publishedMs } : {}),
           });

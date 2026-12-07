@@ -53,6 +53,55 @@ export class PlanarRing {
     return n;
   }
 
+  readResampled(outputs: Float32Array[], frames: number, rate: number, fracRef: { v: number }): number {
+    // 4-point Hermite cubic interpolation (Catmull-Rom) for artifact-free micro-time-scaling
+    // without high-frequency linear roll-off; falls back to linear when size < 4.
+    let frac = fracRef.v;
+    let outIdx = 0;
+    const cap = this.capacity;
+    while (outIdx < frames && this.size >= 2) {
+      const idx1 = this.readPos;
+      const idx2 = idx1 + 1 < cap ? idx1 + 1 : 0;
+      if (this.size >= 4) {
+        const idx3 = idx2 + 1 < cap ? idx2 + 1 : 0;
+        const hasPrev = this.readTotal > 0 && this.size < cap;
+        const idx0 = idx1 > 0 ? idx1 - 1 : cap - 1;
+        const t = frac;
+        for (let c = 0; c < outputs.length; c++) {
+          const src = this.buffers[c < this.channels ? c : 0]!;
+          const y1 = src[idx1]!;
+          const y2 = src[idx2]!;
+          const y0 = hasPrev ? src[idx0]! : 2 * y1 - y2;
+          const y3 = src[idx3]!;
+          const c0 = y1;
+          const c1 = 0.5 * (y2 - y0);
+          const c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+          const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+          outputs[c]![outIdx] = ((c3 * t + c2) * t + c1) * t + c0;
+        }
+      } else {
+        const w1 = frac;
+        const w0 = 1 - w1;
+        for (let c = 0; c < outputs.length; c++) {
+          const src = this.buffers[c < this.channels ? c : 0]!;
+          outputs[c]![outIdx] = src[idx1]! * w0 + src[idx2]! * w1;
+        }
+      }
+      outIdx++;
+      frac += rate;
+      if (frac >= 1) {
+        const adv = Math.floor(frac);
+        frac -= adv;
+        const step = adv < this.size ? adv : this.size;
+        this.readPos = (this.readPos + step) % cap;
+        this.size -= step;
+        this.readTotal += step;
+      }
+    }
+    fracRef.v = frac;
+    return outIdx;
+  }
+
   skip(frames: number): number {
     const n = frames < this.size ? frames : this.size;
     if (n <= 0) return 0;
@@ -72,46 +121,93 @@ export class PlanarRing {
 export class PlayoutController {
   target: number;
   slack: number;
+  slowRate: number;
+  fastRate: number;
+  hardOver: number;
   state: 'idle' | 'buffering' | 'playing' = 'buffering';
   underruns = 0;
   droppedFrames = 0;
   playedFrames = 0;
   firstAudioAt = -1;
+  fadeInLeft = 0;
+  fadeInTotal = 192;
+  fracRef = { v: 0 };
+  lastRate = 1.0;
 
-  constructor(targetFrames: number, slackFrames: number) {
+  constructor(
+    targetFrames: number,
+    slackFrames: number,
+    slowRate = 0.9985,
+    fastRate = 1.0015,
+    hardOverFrames = 13440,
+  ) {
     this.target = targetFrames;
     this.slack = slackFrames;
+    this.slowRate = slowRate;
+    this.fastRate = fastRate;
+    this.hardOver = hardOverFrames;
   }
 
   render(ring: PlanarRing, outputs: Float32Array[], frames: number): void {
     if (this.state === 'idle') {
       for (let c = 0; c < outputs.length; c++) outputs[c]!.fill(0);
+      this.lastRate = 1.0;
       return;
     }
     if (this.state === 'buffering') {
       if (ring.size < this.target) {
         for (let c = 0; c < outputs.length; c++) outputs[c]!.fill(0);
+        this.lastRate = 1.0;
         return;
       }
       this.state = 'playing';
+      this.fracRef.v = 0;
+      if (this.underruns > 0) this.fadeInLeft = this.fadeInTotal;
       if (this.firstAudioAt < 0) this.firstAudioAt = ring.readTotal;
     }
 
-    // Trim excessive buffer drift back near target so live latency stays razor-tight.
     const maxAllowed = this.target + this.slack;
-    if (ring.size > maxAllowed) {
+    const hardLimit = maxAllowed + this.hardOver;
+    if (ring.size > hardLimit) {
       this.droppedFrames += ring.skip(ring.size - this.target);
+      this.fracRef.v = 0;
+      this.fadeInLeft = Math.max(this.fadeInLeft, 192);
     }
 
-    const got = ring.read(outputs, frames);
+    let got: number;
+    const deficit = this.target - ring.size;
+    if (this.slowRate < 0.9999 && deficit > 960 && ring.size >= frames + 4) {
+      this.lastRate = this.slowRate;
+      got = ring.readResampled(outputs, frames, this.slowRate, this.fracRef);
+    } else if (this.fastRate > 1.0001 && ring.size > maxAllowed && ring.size >= frames + 8) {
+      const gear2Rate = Math.max(this.fastRate, 1.025);
+      this.lastRate = gear2Rate;
+      got = ring.readResampled(outputs, frames, gear2Rate, this.fracRef);
+    } else if (this.fastRate > 1.0001 && ring.size > this.target + 960 && ring.size >= frames + 8) {
+      this.lastRate = this.fastRate;
+      got = ring.readResampled(outputs, frames, this.fastRate, this.fracRef);
+    } else {
+      this.fracRef.v = 0;
+      this.lastRate = 1.0;
+      got = ring.read(outputs, frames);
+    }
     this.playedFrames += got;
+    if (this.fadeInLeft > 0 && got > 0) {
+      const total = this.fadeInTotal;
+      const done = total - this.fadeInLeft;
+      const count = Math.min(got, this.fadeInLeft);
+      for (let i = 0; i < count; i++) {
+        const ramp = 0.5 - 0.5 * Math.cos((Math.PI * (done + i + 1)) / total);
+        for (let c = 0; c < outputs.length; c++) outputs[c]![i] = outputs[c]![i]! * ramp;
+      }
+      this.fadeInLeft -= count;
+    }
     if (got < frames) {
       this.underruns += 1;
       for (let c = 0; c < outputs.length; c++) {
         const ch = outputs[c]!;
-        // Micro-fade to zero to eliminate click on underrun
         const last = got > 0 ? (ch[got - 1] ?? 0) : 0;
-        const fade = Math.min(16, frames - got);
+        const fade = Math.min(32, frames - got);
         for (let i = 0; i < fade; i++) ch[got + i] = last * (1 - (i + 1) / (fade + 1));
         ch.fill(0, got + fade);
       }
@@ -134,7 +230,7 @@ export class TimeMarks {
       ...(pubMs !== undefined ? { pubMs } : {}),
       ...(pts !== undefined ? { pts } : {}),
     });
-    if (this.marks.length > 64) this.marks.shift();
+    if (this.marks.length > 512) this.marks.shift();
   }
 
   lookup(readSample: number): { pubMs?: number; pts?: number } {

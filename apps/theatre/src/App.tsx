@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import Hls from 'hls.js';
+import type Hls from 'hls.js';
 import {
   WaveyPlayerEngine,
   type AudioMeterFrame,
@@ -102,9 +102,13 @@ async function loadRaptorQWasm(): Promise<RaptorQWasmModule> {
     const mod = (await import(/* @vite-ignore */ `${base}/raptorq_wasm.js`)) as {
       default: (input?: string | URL) => Promise<unknown>;
       WasmRaptorQObjectDecoder: RaptorQWasmModule['WasmRaptorQObjectDecoder'];
+      decodeObject?: RaptorQWasmModule['decodeObject'];
     };
     await mod.default(`${base}/raptorq_wasm_bg.wasm`);
-    return { WasmRaptorQObjectDecoder: mod.WasmRaptorQObjectDecoder };
+    return {
+      WasmRaptorQObjectDecoder: mod.WasmRaptorQObjectDecoder,
+      ...(typeof mod.decodeObject === 'function' ? { decodeObject: mod.decodeObject } : {}),
+    };
   })();
   try {
     return await raptorqWasmPromise;
@@ -211,8 +215,13 @@ export function App() {
   const phaseRef = useRef(0);
   const latencyWindowRef = useRef<{ at: number; ms: number }[]>([]);
   const lastLatencyUiAtRef = useRef(0);
+  const lastTelemetryUiAtRef = useRef(0);
+  const lastMeterUiAtRef = useRef(0);
+  const hasVideoRef = useRef(false);
+  const viewRef = useRef<TheatreView>(initialParams.get('view') === 'signal' ? 'signal' : 'stage');
 
   const [view, setView] = useState<TheatreView>(initialParams.get('view') === 'signal' ? 'signal' : 'stage');
+  viewRef.current = view;
   const initialHls = initialParams.get('hls');
   const [hlsMode, setHlsMode] = useState<HlsDeliveryMode>(
     initialHls === 'parts' ||
@@ -269,12 +278,23 @@ export function App() {
         if (s === 'idle' || s === 'stopped' || s === 'failed') {
           latencyWindowRef.current = [];
           setLatency4s(null);
+          hasVideoRef.current = false;
+          lastTelemetryUiAtRef.current = 0;
+          lastMeterUiAtRef.current = 0;
         }
       },
       telemetry: (t) => {
-        setTelemetry(t);
+        const now = Date.now();
+        const nextHasVideo = Boolean(t.video?.decodedFrames);
+        const videoFlipped = nextHasVideo !== hasVideoRef.current;
+        hasVideoRef.current = nextHasVideo;
+
+        const minInterval = viewRef.current === 'signal' ? 100 : 150;
+        if (videoFlipped || lastTelemetryUiAtRef.current === 0 || now - lastTelemetryUiAtRef.current >= minInterval) {
+          lastTelemetryUiAtRef.current = now;
+          setTelemetry(t);
+        }
         if (t.latencyMs !== null && t.latencyMs !== undefined) {
-          const now = Date.now();
           const win = latencyWindowRef.current;
           win.push({ at: now, ms: t.latencyMs });
           const cutoff = now - 4000;
@@ -298,9 +318,16 @@ export function App() {
         }
       },
       meter: (m) => {
-        setMeter(m);
-        phaseRef.current += 0.045;
-        drawMinimalScope(audioCanvasRef.current, m, phaseRef.current);
+        const now = Date.now();
+        if (!hasVideoRef.current && viewRef.current === 'stage') {
+          phaseRef.current += 0.045;
+          drawMinimalScope(audioCanvasRef.current, m, phaseRef.current);
+        }
+        const minInterval = viewRef.current === 'signal' ? 100 : 150;
+        if (lastMeterUiAtRef.current === 0 || now - lastMeterUiAtRef.current >= minInterval) {
+          lastMeterUiAtRef.current = now;
+          setMeter(m);
+        }
       },
       error: (e) => setError(e.message),
     });
@@ -310,6 +337,28 @@ export function App() {
       engine.stop();
     };
   }, []);
+
+  // Gently pre-warm the active codec / RaptorQ WASM module while idle so clicking Play has 0 WASM RTTs.
+  useEffect(() => {
+    const prewarm = () => {
+      if (programmeInfo?.category === 'video') {
+        if (hlsMode === 'webtransport' || hlsMode === 'webrtc-raptorq') {
+          void loadRaptorQWasm().catch(() => undefined);
+        }
+      } else if (refCodec === 'flac' || programmeInfo?.codec === 'flac') {
+        void loadSoundKitFlacWasm().catch(() => undefined);
+      } else {
+        void loadSoundKitOpusWasm().catch(() => undefined);
+      }
+    };
+    const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void });
+    if (typeof ric.requestIdleCallback === 'function') {
+      const id = ric.requestIdleCallback(prewarm, { timeout: 600 });
+      return () => ric.cancelIdleCallback?.(id);
+    }
+    const tid = window.setTimeout(prewarm, 200);
+    return () => window.clearTimeout(tid);
+  }, [programmeInfo?.category, programmeInfo?.codec, hlsMode, refCodec]);
 
   useEffect(() => {
     if (view === 'stage' && !meter) {
@@ -483,54 +532,66 @@ export function App() {
       video.src = nativeHlsUrl.replace(/\/master\.m3u8(\?|$)/, '/stream.m3u8$1');
       video.load();
       void video.play().catch(() => undefined);
-    } else if (Hls.isSupported()) {
-      setNativeEngineKind('hlsjs');
-      const hls = new Hls({
-        lowLatencyMode: true,
-        liveSyncDurationCount: 2,
-        liveMaxLatencyDurationCount: 6,
-        maxLiveSyncPlaybackRate: 1.2,
-        backBufferLength: 30,
-        enableWorker: true,
-      });
-      hlsInstanceRef.current = hls;
-      hls.loadSource(nativeHlsUrl);
-      hls.attachMedia(video);
-      hls.on(Hls.Events.MANIFEST_PARSED, (_ev, data) => {
-        if (cancelled) return;
-        // Default to locked highest resolution (4K) instead of Auto ABR
-        if (data.levels && data.levels.length > 0) {
-          let bestIdx = 0;
-          let bestH = -1;
-          let bestBr = -1;
-          for (let i = 0; i < data.levels.length; i++) {
-            const lvl = data.levels[i]!;
-            const h = lvl.height ?? 0;
-            const br = lvl.bitrate ?? 0;
-            if (h > bestH || (h === bestH && br > bestBr)) {
-              bestH = h;
-              bestBr = br;
-              bestIdx = i;
-            }
-          }
-          hls.loadLevel = bestIdx;
-          hls.currentLevel = bestIdx;
-          hls.nextLevel = bestIdx;
-        }
-        void video.play().catch(() => undefined);
-      });
-      hls.on(Hls.Events.ERROR, (_ev, data) => {
-        if (cancelled || !data.fatal) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          hls.startLoad();
-        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          hls.recoverMediaError();
-        } else {
-          setError(`HLS error: ${data.details}`);
-        }
-      });
     } else {
-      setError('This browser does not support Native HLS or MSE (hls.js).');
+      // Dynamically code-split hls.js (~624 KB) so it is NEVER downloaded unless Native MSE fallback is opened.
+      void import('hls.js')
+        .then(({ default: Hls }) => {
+          if (cancelled) return;
+          if (!Hls.isSupported()) {
+            setError('This browser does not support Native HLS or MSE (hls.js).');
+            return;
+          }
+          setNativeEngineKind('hlsjs');
+          const hls = new Hls({
+            lowLatencyMode: true,
+            liveSyncDurationCount: 2,
+            liveMaxLatencyDurationCount: 6,
+            maxLiveSyncPlaybackRate: 1.2,
+            backBufferLength: 30,
+            enableWorker: true,
+          });
+          hlsInstanceRef.current = hls;
+          hls.loadSource(nativeHlsUrl);
+          hls.attachMedia(video);
+          hls.on(Hls.Events.MANIFEST_PARSED, (_ev, data) => {
+            if (cancelled) return;
+            // Default to locked highest resolution (4K) instead of Auto ABR
+            if (data.levels && data.levels.length > 0) {
+              let bestIdx = 0;
+              let bestH = -1;
+              let bestBr = -1;
+              for (let i = 0; i < data.levels.length; i++) {
+                const lvl = data.levels[i]!;
+                const h = lvl.height ?? 0;
+                const br = lvl.bitrate ?? 0;
+                if (h > bestH || (h === bestH && br > bestBr)) {
+                  bestH = h;
+                  bestBr = br;
+                  bestIdx = i;
+                }
+              }
+              hls.loadLevel = bestIdx;
+              hls.currentLevel = bestIdx;
+              hls.nextLevel = bestIdx;
+            }
+            void video.play().catch(() => undefined);
+          });
+          hls.on(Hls.Events.ERROR, (_ev, data) => {
+            if (cancelled || !data.fatal) return;
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              hls.startLoad();
+            } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              hls.recoverMediaError();
+            } else {
+              setError(`HLS error: ${data.details}`);
+            }
+          });
+        })
+        .catch((err: unknown) => {
+          if (!cancelled) {
+            setError(`Failed to load hls.js: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        });
     }
 
     return () => {
@@ -659,8 +720,6 @@ export function App() {
     const tQuery = ticket.trim() ? `?t=${encodeURIComponent(ticket.trim())}` : '';
 
     try {
-      const opusWasm = codec === 'opus-custom' || codec === 'opus' ? await loadSoundKitOpusWasm() : undefined;
-      const flacWasm = codec === 'flac' ? await loadSoundKitFlacWasm() : undefined;
       const hlsPlaylistUrl = isVideoStream
         ? `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/master.m3u8${tQuery}`
         : `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/stream.m3u8${tQuery}`;
@@ -670,8 +729,21 @@ export function App() {
         setState('playing');
         return;
       }
+      const needRaptorQ = isVideoStream && (activeHlsMode === 'webtransport' || activeHlsMode === 'webrtc-raptorq');
+      const [opusWasm, flacWasm, raptorqWasm] = await Promise.all([
+        codec === 'opus-custom' || codec === 'opus' ? loadSoundKitOpusWasm() : Promise.resolve(undefined),
+        codec === 'flac' ? loadSoundKitFlacWasm() : Promise.resolve(undefined),
+        needRaptorQ ? loadRaptorQWasm().catch(() => undefined) : Promise.resolve(undefined),
+      ]);
+      const edgeMeta = targetEdge
+        ? {
+            edgeNode: targetEdge.id,
+            edgeRegion: targetEdge.region,
+            edgeSite: targetEdge.site ?? targetEdge.region,
+            ...(typeof targetEdge.rttMs === 'number' ? { edgeRttMs: targetEdge.rttMs } : {}),
+          }
+        : {};
       if (activeHlsMode === 'webtransport' && isVideoStream) {
-        const raptorqWasm = await loadRaptorQWasm().catch(() => undefined);
         await engineRef.current.connectDirectWebTransport(
           `${edgeOrigin}/`,
           {
@@ -686,12 +758,11 @@ export function App() {
             ...(raptorqWasm ? { raptorqWasm } : {}),
             wrqDeadlineMs: initialWrqDeadline,
             ...(initialLossPct > 0 ? { wrqSyntheticLossPct: initialLossPct } : {}),
-            ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region, ...(typeof targetEdge.rttMs === 'number' ? { edgeRttMs: targetEdge.rttMs } : {}) } : {}),
+            ...edgeMeta,
             canvas: videoCanvasRef.current,
           },
         );
       } else if (activeHlsMode === 'webrtc-raptorq' && isVideoStream) {
-        const raptorqWasm = await loadRaptorQWasm().catch(() => undefined);
         await engineRef.current.connectDirectWebRtcUdp(
           `${edgeOrigin}/rtc/${encodeURIComponent(targetStream)}${tQuery}`,
           {
@@ -704,7 +775,7 @@ export function App() {
             ...(raptorqWasm ? { raptorqWasm } : {}),
             wrqDeadlineMs: initialWrqDeadline,
             ...(initialLossPct > 0 ? { wrqSyntheticLossPct: initialLossPct } : {}),
-            ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region, ...(typeof targetEdge.rttMs === 'number' ? { edgeRttMs: targetEdge.rttMs } : {}) } : {}),
+            ...edgeMeta,
             canvas: videoCanvasRef.current,
           },
         );
@@ -723,7 +794,7 @@ export function App() {
             ...(isVideoStream ? { abr: { defaultManual: 'highest' as const } } : {}),
             ...(opusWasm ? { opusWasm } : {}),
             ...(flacWasm ? { flacWasm } : {}),
-            ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region, ...(typeof targetEdge.rttMs === 'number' ? { edgeRttMs: targetEdge.rttMs } : {}) } : {}),
+            ...edgeMeta,
             canvas: videoCanvasRef.current,
           },
         );
@@ -742,7 +813,7 @@ export function App() {
               frameUs,
               ...(opusWasm ? { opusWasm } : {}),
               ...(flacWasm ? { flacWasm } : {}),
-              ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region } : {}),
+              ...edgeMeta,
               canvas: videoCanvasRef.current,
             },
           );
@@ -760,7 +831,7 @@ export function App() {
                 tailParts: frameUs <= 2_500 ? 45 : Math.max(2, Math.round(50_000 / frameUs)),
                 ...(opusWasm ? { opusWasm } : {}),
                 ...(flacWasm ? { flacWasm } : {}),
-                ...(targetEdge ? { edgeNode: targetEdge.id, edgeRegion: targetEdge.region, edgeSite: targetEdge.site ?? targetEdge.region } : {}),
+                ...edgeMeta,
                 canvas: videoCanvasRef.current,
               },
             );

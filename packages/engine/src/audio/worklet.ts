@@ -12,6 +12,7 @@ export interface WorkletStatsMessage {
   dropped: number;
   played: number;
   state: 'idle' | 'buffering' | 'playing';
+  rate?: number;
   playingPubMs?: number;
   playingPts?: number;
   meter: {
@@ -73,19 +74,38 @@ class PlanarRing {
     return n;
   }
   readResampled(outputs, frames, rate, fracRef) {
-    // Smooth linear-interpolated micro-time-scaling (e.g. 0.90x to build WiFi jitter cushion without clicks,
-    // or 1.04x to gently absorb catch-up bursts without hard-skipping).
+    // 4-point Hermite cubic interpolation (Catmull-Rom) for artifact-free micro-time-scaling
+    // without high-frequency linear roll-off; falls back to linear when size < 4.
     let frac = fracRef.v;
     let outIdx = 0;
     const cap = this.capacity;
     while (outIdx < frames && this.size >= 2) {
-      const idx0 = this.readPos;
-      const idx1 = idx0 + 1 < cap ? idx0 + 1 : 0;
-      const w1 = frac;
-      const w0 = 1 - w1;
-      for (let c = 0; c < outputs.length; c++) {
-        const src = this.buffers[c < this.channels ? c : 0];
-        outputs[c][outIdx] = src[idx0] * w0 + src[idx1] * w1;
+      const idx1 = this.readPos;
+      const idx2 = idx1 + 1 < cap ? idx1 + 1 : 0;
+      if (this.size >= 4) {
+        const idx3 = idx2 + 1 < cap ? idx2 + 1 : 0;
+        const hasPrev = this.readTotal > 0 && this.size < cap;
+        const idx0 = idx1 > 0 ? idx1 - 1 : cap - 1;
+        const t = frac;
+        for (let c = 0; c < outputs.length; c++) {
+          const src = this.buffers[c < this.channels ? c : 0];
+          const y1 = src[idx1];
+          const y2 = src[idx2];
+          const y0 = hasPrev ? src[idx0] : (2 * y1 - y2);
+          const y3 = src[idx3];
+          const c0 = y1;
+          const c1 = 0.5 * (y2 - y0);
+          const c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+          const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+          outputs[c][outIdx] = ((c3 * t + c2) * t + c1) * t + c0;
+        }
+      } else {
+        const w1 = frac;
+        const w0 = 1 - w1;
+        for (let c = 0; c < outputs.length; c++) {
+          const src = this.buffers[c < this.channels ? c : 0];
+          outputs[c][outIdx] = src[idx1] * w0 + src[idx2] * w1;
+        }
       }
       outIdx++;
       frac += rate;
@@ -131,15 +151,18 @@ class PlayoutController {
     this.fadeInLeft = 0;
     this.fadeInTotal = 192;
     this.fracRef = { v: 0 };
+    this.lastRate = 1.0;
   }
   render(ring, outputs, frames) {
     if (this.state === 'idle') {
       for (let c = 0; c < outputs.length; c++) outputs[c].fill(0);
+      this.lastRate = 1.0;
       return;
     }
     if (this.state === 'buffering') {
       if (ring.size < this.target) {
         for (let c = 0; c < outputs.length; c++) outputs[c].fill(0);
+        this.lastRate = 1.0;
         return;
       }
       this.state = 'playing';
@@ -158,13 +181,21 @@ class PlayoutController {
     const deficit = this.target - ring.size;
     if (this.slowRate < 0.9999 && deficit > 960 && ring.size >= frames + 4) {
       // Recipe-controlled gentle cushion growth (Adaptive: 0.9985x = +-2.6 cents inaudible; Ultra-Low: 0.988x).
+      this.lastRate = this.slowRate;
       got = ring.readResampled(outputs, frames, this.slowRate, this.fracRef);
     } else if (this.fastRate > 1.0001 && ring.size > maxAllowed && ring.size >= frames + 8) {
-      // Recipe-controlled gentle catch-up (Adaptive: 1.0015x inaudible; Ultra-Low: 1.012x).
+      // Second catch-up gear above maxAllowed: drains startup/burst excess cleanly without clicking.
+      const gear2Rate = Math.max(this.fastRate, 1.025);
+      this.lastRate = gear2Rate;
+      got = ring.readResampled(outputs, frames, gear2Rate, this.fracRef);
+    } else if (this.fastRate > 1.0001 && ring.size > this.target + 960 && ring.size >= frames + 8) {
+      // Recipe-controlled gentle catch-up whenever > +20 ms above target (Adaptive: 1.0015x; Ultra-Low: 1.012x).
+      this.lastRate = this.fastRate;
       got = ring.readResampled(outputs, frames, this.fastRate, this.fracRef);
     } else {
       // Strict 1.000x bit-exact sample copy (always used by Stable, and inside target band for Adaptive/Ultra-Low).
       this.fracRef.v = 0;
+      this.lastRate = 1.0;
       got = ring.read(outputs, frames);
     }
     this.playedFrames += got;
@@ -328,6 +359,7 @@ class WaveyTheatreProcessor extends AudioWorkletProcessor {
         dropped: this.ctl.droppedFrames,
         played: this.ctl.playedFrames,
         state: this.ctl.state,
+        rate: this.ctl.lastRate,
         meter: {
           peakL: toDb(this.peakL),
           peakR: toDb(this.peakR),

@@ -121,14 +121,22 @@ export const BUFFER_RECIPES: Readonly<Record<BufferProfile, BufferRecipeSpec>> =
 };
 
 export const MAX_DVR_WINDOW_SEC = 30;
+export const MAX_BACK_CACHE_BYTES = 48 * 1024 * 1024;
+const EDGE_FAILOVER_COOLDOWN_MS = 30_000;
 
 interface BackCacheEntry {
   atMs: number;
   durationMs: number;
+  bytes: number;
   audioUnits: EncodedAudioUnit[];
   videoUnits: EncodedVideoUnit[];
   hasKeyframe: boolean;
 }
+
+type DirectConnectSpec =
+  | { kind: 'll-hls'; url: string; opts: Parameters<WaveyPlayerEngine['connectDirectLlHls']>[1] }
+  | { kind: 'webtransport'; url: string; opts: Parameters<WaveyPlayerEngine['connectDirectWebTransport']>[1] }
+  | { kind: 'webrtc-udp'; url: string; opts: Parameters<WaveyPlayerEngine['connectDirectWebRtcUdp']>[1] };
 
 interface DirectWebRtcRestoreSpec {
   whepUrl: string;
@@ -156,6 +164,8 @@ export class WaveyPlayerEngine {
   private videoPlayer: WaveyVideoPlayer | undefined;
   private videoCanvas: HTMLCanvasElement | null = null;
   private lastAudioPtsSamples: number | null = null;
+  private lastStatsCtxTime = 0;
+  private lastStatsRate = 1.0;
   private activeTransport: MediaTransport | undefined;
   private loopbackTimer: ReturnType<typeof setInterval> | undefined;
   private session: ListenSession | undefined;
@@ -167,6 +177,7 @@ export class WaveyPlayerEngine {
   private lastGapMs = 0;
   private peakGapMs = 0;
   private peakGapAt = 0;
+  private lastPeakDecayAt = 0;
   private lostUnits = 0;
   private raptorqRepairs = 0;
   private bytesWindow = 0;
@@ -178,6 +189,7 @@ export class WaveyPlayerEngine {
   private lastCalmRelaxAt = Date.now();
   private lastUnderrunAt = 0;
   private connectStartedAt = 0;
+  private firstPlayingAt = 0;
   private lastUnderruns = 0;
   private pushBatchCh: Float32Array[][] = [];
   private pushBatchFrames = 0;
@@ -191,6 +203,8 @@ export class WaveyPlayerEngine {
 
   // 30-second rolling back-cache & dynamic LL-HLS timeshift state
   private backCache: BackCacheEntry[] = [];
+  private backCacheHead = 0;
+  private backCacheBytes = 0;
   private serverDvrWindowSec = 0;
   private dvrMode: 'live' | 'cache' | 'server-hls' = 'live';
   private dvrBehindSec = 0;
@@ -200,6 +214,9 @@ export class WaveyPlayerEngine {
   private dvrAnchorEntryMs = 0;
   private dvrPacerTimer: ReturnType<typeof setInterval> | undefined;
   private directRtcSpec: DirectWebRtcRestoreSpec | undefined;
+  private directConnectSpec: DirectConnectSpec | undefined;
+  private failedOrigins = new Map<string, number>();
+  private preservingFailedOrigins = false;
   private activeConnectCfg: ConnectConfig | undefined;
   private abrState: AbrTelemetry | undefined;
 
@@ -245,6 +262,7 @@ export class WaveyPlayerEngine {
     const capMs = this.recipeCapMs();
     this.targetMs = Math.max(initMs, Math.min(capMs, initMs));
     this.peakGapMs = 0;
+    this.lastPeakDecayAt = 0;
     this.lastCalmRelaxAt = Date.now();
     this.pushRecipeToWorklet();
   }
@@ -257,9 +275,10 @@ export class WaveyPlayerEngine {
       if (this.bufferProfile === 'stable') return Math.round(rtt * 3.0) + 220;
       return Math.round(rtt * 2.0) + 100;
     }
-    if (this.bufferProfile === 'ultra-low') return Math.round(rtt * 0.6);
+    // FEC-protected unreliable UDP (webtransport / webrtc-udp): 0-RTT FEC heals without adding RTT jitter.
+    if (this.bufferProfile === 'ultra-low') return Math.min(75, Math.round(rtt * 0.35));
     if (this.bufferProfile === 'stable') return Math.round(rtt * 1.5) + 80;
-    return Math.round(rtt * 1.0) + 30;
+    return Math.min(130, Math.round(rtt * 0.5) + 20);
   }
 
   private recipeInitMs(kind: TransportKind): number {
@@ -281,9 +300,10 @@ export class WaveyPlayerEngine {
     if (!this.worklet) return;
     const r = BUFFER_RECIPES[this.bufferProfile];
     const targetFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
-    const dynamicSlackMs = Math.max(r.slackMs, this.targetMs + Math.round(this.measuredEdgeRttMs * 1.2) + 120);
-    const dynamicHardOverMs = Math.max(r.hardOverMs, dynamicSlackMs + 160);
-    const slackFrames = Math.max(targetFrames, Math.round((dynamicSlackMs * this.currentSampleRate) / 1000));
+    // Pure deltas above target (worklet computes maxAllowed = target + slack, hardLimit = maxAllowed + hardOver).
+    const dynamicSlackMs = Math.max(r.slackMs, Math.round(this.measuredEdgeRttMs * 0.5) + 60);
+    const dynamicHardOverMs = r.hardOverMs;
+    const slackFrames = Math.round((dynamicSlackMs * this.currentSampleRate) / 1000);
     const hardOverFrames = Math.round((dynamicHardOverMs * this.currentSampleRate) / 1000);
     this.worklet.port.postMessage({
       t: 'recipe',
@@ -361,10 +381,11 @@ export class WaveyPlayerEngine {
     }
 
     const cacheSec = this.getClientCacheSeconds();
+    const cacheLen = this.backCache.length - this.backCacheHead;
     const preferServerHls =
       this.activeTransport?.kind === 'll-hls' &&
       this.serverDvrWindowSec >= 2 &&
-      (clamped > cacheSec + 0.5 || this.backCache.length === 0);
+      (clamped > cacheSec + 0.5 || cacheLen === 0);
 
     if (preferServerHls && this.activeTransport?.seekBehindLive) {
       this.stopCacheDvrPacer();
@@ -378,12 +399,12 @@ export class WaveyPlayerEngine {
     }
 
     // Instant zero-wait scrub inside our 30-second rolling back-cache!
-    if (this.backCache.length === 0) return;
+    if (cacheLen === 0) return;
     const latestAt = this.backCache[this.backCache.length - 1]!.atMs;
     const targetAt = latestAt - clamped * 1000;
 
-    let startIdx = 0;
-    for (let i = this.backCache.length - 1; i >= 0; i--) {
+    let startIdx = this.backCacheHead;
+    for (let i = this.backCache.length - 1; i >= this.backCacheHead; i--) {
       if (this.backCache[i]!.atMs <= targetAt) {
         startIdx = i;
         break;
@@ -391,9 +412,15 @@ export class WaveyPlayerEngine {
     }
 
     // If video units exist in the back-cache, align backward to the nearest keyframe so H.264 decodes cleanly!
-    const hasVideoCache = this.backCache.some((e) => e.videoUnits.length > 0);
+    let hasVideoCache = false;
+    for (let i = this.backCacheHead; i < this.backCache.length; i++) {
+      if (this.backCache[i]!.videoUnits.length > 0) {
+        hasVideoCache = true;
+        break;
+      }
+    }
     if (hasVideoCache) {
-      for (let i = startIdx; i >= 0; i--) {
+      for (let i = startIdx; i >= this.backCacheHead; i--) {
         if (this.backCache[i]!.hasKeyframe) {
           startIdx = i;
           break;
@@ -418,8 +445,10 @@ export class WaveyPlayerEngine {
     this.dvrBehindSec = 0;
     this.peakGapMs = 0;
     this.peakGapAt = Date.now();
+    this.lastPeakDecayAt = 0;
     this.lastCalmRelaxAt = Date.now();
     this.connectStartedAt = Date.now();
+    this.firstPlayingAt = 0;
     const kind: TransportKind = this.loopbackTimer ? 'loopback' : (this.activeTransport?.kind ?? 'll-hls');
     this.targetMs = this.recipeInitMs(kind);
     this.pushRecipeToWorklet();
@@ -438,14 +467,23 @@ export class WaveyPlayerEngine {
     }
   }
 
+  private clearBackCache(): void {
+    this.backCache = [];
+    this.backCacheHead = 0;
+    this.backCacheBytes = 0;
+    this.dvrCacheCursor = 0;
+  }
+
   private getClientCacheSeconds(): number {
-    if (this.backCache.length < 2) return 0;
-    const spanMs = this.backCache[this.backCache.length - 1]!.atMs - this.backCache[0]!.atMs;
+    if (this.backCache.length - this.backCacheHead < 2) return 0;
+    const spanMs = this.backCache[this.backCache.length - 1]!.atMs - this.backCache[this.backCacheHead]!.atMs;
     return Math.max(0, Math.min(MAX_DVR_WINDOW_SEC, spanMs / 1000));
   }
 
   private resetPlayoutForSeek(): void {
     this.lastAudioPtsSamples = null;
+    this.lastStatsCtxTime = 0;
+    this.lastStatsRate = 1.0;
     this.pushBatchCh = [];
     this.pushBatchFrames = 0;
     this.pushBatchPubMs = undefined;
@@ -588,8 +626,13 @@ export class WaveyPlayerEngine {
     if (this.dvrMode === 'server-hls') return;
     const now = Date.now();
     let durationMs = 0;
+    let addedBytes = 0;
     for (const u of audioUnits) {
       durationMs += (u.frames * 1000) / Math.max(1, u.sampleRate);
+      addedBytes += u.data.byteLength;
+    }
+    for (const v of videoUnits) {
+      addedBytes += v.data.byteLength;
     }
     if (durationMs === 0 && videoUnits.length > 0) {
       for (const v of videoUnits) {
@@ -598,31 +641,44 @@ export class WaveyPlayerEngine {
     }
     const hasKeyframe = videoUnits.some((v) => v.isKeyframe);
     // Coalesce back-to-back video+audio arrivals from the same fMP4 part (within 6ms) into one entry
-    const tail = this.backCache[this.backCache.length - 1];
+    const hasEntries = this.backCache.length > this.backCacheHead;
+    const tail = hasEntries ? this.backCache[this.backCache.length - 1] : undefined;
     if (tail && now - tail.atMs <= 6 && ((audioUnits.length > 0 && tail.audioUnits.length === 0) || (videoUnits.length > 0 && tail.videoUnits.length === 0))) {
       if (audioUnits.length > 0) tail.audioUnits.push(...audioUnits);
       if (videoUnits.length > 0) tail.videoUnits.push(...videoUnits);
       if (hasKeyframe) tail.hasKeyframe = true;
       tail.durationMs = Math.max(tail.durationMs, durationMs);
+      tail.bytes += addedBytes;
     } else {
       this.backCache.push({
         atMs: now,
         durationMs,
+        bytes: addedBytes,
         audioUnits: audioUnits.slice(),
         videoUnits: videoUnits.slice(),
         hasKeyframe,
       });
     }
+    this.backCacheBytes += addedBytes;
 
-    // Evict entries older than 32 seconds (2s safety margin past 30s window)
+    // Evict entries older than 32s OR exceeding 48 MiB byte cap using O(1) head index (periodic compaction).
     const cutoff = now - (MAX_DVR_WINDOW_SEC + 2) * 1000;
-    let evicted = 0;
-    while (this.backCache.length > 1 && this.backCache[0]!.atMs < cutoff) {
-      this.backCache.shift();
-      evicted += 1;
+    while (
+      this.backCache.length - this.backCacheHead > 1 &&
+      (this.backCache[this.backCacheHead]!.atMs < cutoff || this.backCacheBytes > MAX_BACK_CACHE_BYTES)
+    ) {
+      this.backCacheBytes = Math.max(0, this.backCacheBytes - this.backCache[this.backCacheHead]!.bytes);
+      this.backCacheHead += 1;
     }
-    if (evicted > 0 && this.dvrMode === 'cache') {
-      this.dvrCacheCursor = Math.max(0, this.dvrCacheCursor - evicted);
+    if (this.dvrMode === 'cache' && this.dvrCacheCursor < this.backCacheHead) {
+      this.dvrCacheCursor = this.backCacheHead;
+    }
+    if (this.backCacheHead >= 256 && this.backCacheHead * 2 >= this.backCache.length) {
+      this.backCache = this.backCache.slice(this.backCacheHead);
+      if (this.dvrMode === 'cache') {
+        this.dvrCacheCursor = Math.max(0, this.dvrCacheCursor - this.backCacheHead);
+      }
+      this.backCacheHead = 0;
     }
   }
 
@@ -652,6 +708,7 @@ export class WaveyPlayerEngine {
   ): Promise<void> {
     this.stop();
     this.connectStartedAt = Date.now();
+    this.directConnectSpec = { kind: 'll-hls', url: playlistUrl, opts };
     if (opts.edgeRttMs !== undefined) this.measuredEdgeRttMs = Math.max(0, Math.min(1500, Math.round(opts.edgeRttMs)));
     if (opts.canvas !== undefined) this.videoCanvas = opts.canvas;
     this.setState('connecting');
@@ -680,10 +737,12 @@ export class WaveyPlayerEngine {
       ...(opts.mode ? { mode: opts.mode } : {}),
       ...(opts.tailParts ? { tailParts: opts.tailParts } : {}),
       ...(opts.abr ? { abr: opts.abr } : {}),
+      ...(this.measuredEdgeRttMs > 0 ? { edgeRttMs: this.measuredEdgeRttMs } : {}),
       ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
       sink: this.makeDirectSink(),
     });
     this.activeTransport = lane;
+    this.pushRecipeToWorklet();
     await lane.start();
     this.setState('playing');
   }
@@ -721,6 +780,7 @@ export class WaveyPlayerEngine {
   ): Promise<void> {
     this.stop();
     this.connectStartedAt = Date.now();
+    this.directConnectSpec = { kind: 'webtransport', url: wtUrl, opts };
     if (opts.edgeRttMs !== undefined) this.measuredEdgeRttMs = Math.max(0, Math.min(1500, Math.round(opts.edgeRttMs)));
     if (opts.canvas !== undefined) this.videoCanvas = opts.canvas;
     this.setState('connecting');
@@ -756,6 +816,7 @@ export class WaveyPlayerEngine {
       sink: this.makeDirectSink(),
     });
     this.activeTransport = lane;
+    this.pushRecipeToWorklet();
     try {
       await lane.start();
       this.setState('playing');
@@ -815,6 +876,7 @@ export class WaveyPlayerEngine {
   ): Promise<void> {
     this.stop();
     this.connectStartedAt = Date.now();
+    this.directConnectSpec = { kind: 'webrtc-udp', url: whepUrl, opts };
     if (opts.edgeRttMs !== undefined) this.measuredEdgeRttMs = Math.max(0, Math.min(1500, Math.round(opts.edgeRttMs)));
     if (opts.canvas !== undefined) this.videoCanvas = opts.canvas;
     this.setState('connecting');
@@ -868,6 +930,7 @@ export class WaveyPlayerEngine {
       sink: this.makeDirectSink(),
     });
     this.activeTransport = lane;
+    this.pushRecipeToWorklet();
     await lane.start();
     this.setState('playing');
   }
@@ -875,6 +938,7 @@ export class WaveyPlayerEngine {
   /** Connects to a live Wavey Cloud stream via POST /v1/listen and starts the lowest-latency transport available. */
   async connect(cfg: ConnectConfig): Promise<ListenSession> {
     this.stop();
+    this.connectStartedAt = Date.now();
     this.activeConnectCfg = cfg;
     this.setState('connecting');
 
@@ -1123,13 +1187,16 @@ export class WaveyPlayerEngine {
 
   stop(): void {
     this.stopCacheDvrPacer();
-    this.backCache = [];
+    this.clearBackCache();
     this.serverDvrWindowSec = 0;
     this.dvrMode = 'live';
     this.dvrBehindSec = 0;
     this.dynamicHlsActive = false;
-    this.dvrCacheCursor = 0;
     this.directRtcSpec = undefined;
+    this.directConnectSpec = undefined;
+    if (!this.preservingFailedOrigins) {
+      this.failedOrigins.clear();
+    }
     this.activeConnectCfg = undefined;
     this.abrState = undefined;
     if (this.loopbackTimer) {
@@ -1141,6 +1208,11 @@ export class WaveyPlayerEngine {
     this.videoPlayer?.stop();
     this.videoPlayer = undefined;
     this.lastAudioPtsSamples = null;
+    this.lastStatsCtxTime = 0;
+    this.lastStatsRate = 1.0;
+    this.clockOffsetMs = 0;
+    this.firstPlayingAt = 0;
+    this.lastPeakDecayAt = 0;
     this.lastUnderruns = 0;
     this.jitterMs = 0;
     this.lastGapMs = 0;
@@ -1197,7 +1269,8 @@ export class WaveyPlayerEngine {
 
     const r = BUFFER_RECIPES[this.bufferProfile];
     const targetFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
-    const slackFrames = Math.max(targetFrames, Math.round((r.slackMs * this.currentSampleRate) / 1000));
+    const dynamicSlackMs = Math.max(r.slackMs, Math.round(this.measuredEdgeRttMs * 0.5) + 60);
+    const slackFrames = Math.round((dynamicSlackMs * this.currentSampleRate) / 1000);
     const hardOverFrames = Math.round((r.hardOverMs * this.currentSampleRate) / 1000);
     const node = new AudioWorkletNode(ctx, WORKLET_PROCESSOR_NAME, {
       numberOfInputs: 0,
@@ -1220,7 +1293,10 @@ export class WaveyPlayerEngine {
   }
 
   private async connectBestEdge(edges: EdgeCandidate[], cfg: ConnectConfig): Promise<void> {
-    const order = transportOrder(cfg.transport ?? 'auto');
+    const order = transportOrder(cfg.transport ?? 'auto', {
+      edgeRttMs: this.measuredEdgeRttMs,
+      bitrateKbps: this.currentBitrateKbps,
+    });
     let lastErr: Error | undefined;
 
     for (const edge of edges) {
@@ -1257,12 +1333,119 @@ export class WaveyPlayerEngine {
     if (!this.videoPlayer) {
       this.videoPlayer = new WaveyVideoPlayer({
         canvas: this.videoCanvas,
-        getAudioClockUs: () =>
-          this.lastAudioPtsSamples !== null ? Math.round((this.lastAudioPtsSamples * 1_000_000) / this.currentSampleRate) : null,
+        getAudioClockUs: () => {
+          if (this.lastAudioPtsSamples === null) return null;
+          const basePtsUs = (this.lastAudioPtsSamples * 1_000_000) / this.currentSampleRate;
+          if (!this.ctx) return Math.round(basePtsUs);
+          const elapsedSec = Math.max(0, Math.min(0.25, this.ctx.currentTime - this.lastStatsCtxTime));
+          const hwLatencySec =
+            (this.ctx.baseLatency ?? 0) + ((this.ctx as AudioContext & { outputLatency?: number }).outputLatency ?? 0);
+          const clampedHwSec = Number.isFinite(hwLatencySec) && hwLatencySec > 0 ? Math.min(0.5, hwLatencySec) : 0;
+          return Math.round(basePtsUs + (elapsedSec * this.lastStatsRate - clampedHwSec) * 1_000_000);
+        },
         onError: (err) => this.listeners.error?.(err),
       });
     }
     return this.videoPlayer;
+  }
+
+  private applyClockOffset(offsetMs: number): void {
+    if (Number.isFinite(offsetMs) && Math.abs(offsetMs) < 3_600_000) {
+      this.clockOffsetMs = this.clockOffsetMs === 0 ? offsetMs : this.clockOffsetMs * 0.7 + offsetMs * 0.3;
+    }
+  }
+
+  private tryDirectEdgeFailover(f: TransportFailure): boolean {
+    if ((f.kind !== 'drain' && f.kind !== 'overload') || !f.alternates?.length || !this.directConnectSpec) {
+      return false;
+    }
+    const spec = this.directConnectSpec;
+    const now = Date.now();
+    // Prune expired 30s cooldown entries
+    for (const [origin, at] of this.failedOrigins) {
+      if (now - at >= EDGE_FAILOVER_COOLDOWN_MS) this.failedOrigins.delete(origin);
+    }
+
+    let curUrl: URL;
+    try {
+      curUrl = new URL(spec.url);
+    } catch {
+      return false;
+    }
+    this.failedOrigins.set(curUrl.origin, now);
+
+    let chosenOrigin: string | null = null;
+    let chosenHost = '';
+    for (const alt of f.alternates) {
+      try {
+        const u = new URL(alt.includes('://') ? alt : `${curUrl.protocol}//${alt}`);
+        if (u.origin === curUrl.origin) continue;
+        const failedAt = this.failedOrigins.get(u.origin);
+        if (failedAt !== undefined && now - failedAt < EDGE_FAILOVER_COOLDOWN_MS) continue;
+        chosenOrigin = u.origin;
+        chosenHost = u.host;
+        break;
+      } catch {
+        // ignore malformed alternate header entry
+      }
+    }
+    if (!chosenOrigin) return false;
+
+    const rewriteOrigin = (rawUrl: string): string => {
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.origin === curUrl.origin) {
+          return `${chosenOrigin}${parsed.pathname}${parsed.search}${parsed.hash}`;
+        }
+      } catch {
+        // ignore
+      }
+      return rawUrl;
+    };
+
+    const prevEdge = this.activeEdge?.node;
+    const nextUrl = `${chosenOrigin}${curUrl.pathname}${curUrl.search}${curUrl.hash}`;
+    this.setState('moving');
+    this.listeners.edgeSwitch?.({
+      ...(prevEdge ? { from: prevEdge } : {}),
+      to: chosenHost,
+      transport: spec.kind,
+      reason: f.kind,
+    });
+
+    const reconnect = async () => {
+      this.preservingFailedOrigins = true;
+      try {
+        if (spec.kind === 'll-hls') {
+          await this.connectDirectLlHls(nextUrl, {
+            ...(spec.opts ?? {}),
+            edgeNode: chosenHost,
+          });
+        } else if (spec.kind === 'webtransport') {
+          const opts = spec.opts ?? {};
+          await this.connectDirectWebTransport(nextUrl, {
+            ...opts,
+            ...(opts.fallbackRtcUrl ? { fallbackRtcUrl: rewriteOrigin(opts.fallbackRtcUrl) } : {}),
+            ...(opts.fallbackHlsUrl ? { fallbackHlsUrl: rewriteOrigin(opts.fallbackHlsUrl) } : {}),
+            edgeNode: chosenHost,
+          });
+        } else {
+          const opts = spec.opts ?? {};
+          await this.connectDirectWebRtcUdp(nextUrl, {
+            ...opts,
+            ...(opts.fallbackHlsUrl ? { fallbackHlsUrl: rewriteOrigin(opts.fallbackHlsUrl) } : {}),
+            edgeNode: chosenHost,
+          });
+        }
+      } catch (err) {
+        this.listeners.error?.(err instanceof Error ? err : new Error(String(err)));
+        this.setState('failed');
+      } finally {
+        this.preservingFailedOrigins = false;
+      }
+    };
+    void reconnect();
+    return true;
   }
 
   private makeDirectSink() {
@@ -1284,8 +1467,10 @@ export class WaveyPlayerEngine {
         }
       },
       onArrivalGap: (gapMs: number) => this.handleArrivalGap(gapMs),
+      onClockOffset: (offsetMs: number) => this.applyClockOffset(offsetMs),
       onAbrSwitch: (info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }) => {
         this.currentBitrateKbps = Math.round(info.toBandwidth / 1000);
+        this.clearBackCache();
         this.videoPlayer?.resetForSeek();
         this.listeners.abrSwitch?.(info);
       },
@@ -1296,6 +1481,7 @@ export class WaveyPlayerEngine {
         this.serverDvrWindowSec = Math.max(0, Math.min(MAX_DVR_WINDOW_SEC, seconds));
       },
       onFailure: (f: TransportFailure) => {
+        if (this.tryDirectEdgeFailover(f)) return;
         this.listeners.error?.(new Error(`${f.kind}: ${f.message}`));
         if (!f.recoverable) this.setState('failed');
       },
@@ -1320,13 +1506,20 @@ export class WaveyPlayerEngine {
       onLoss: (lost: number) => {
         this.lostUnits += lost;
         if (this.decoder) {
-          const concealed = this.decoder.conceal(Math.round((this.currentFrameUs * this.currentSampleRate) / 1_000_000));
-          this.worklet?.port.postMessage({ t: 'push', ch: concealed.channels });
+          const frameSamples = Math.max(48, Math.round((this.currentFrameUs * this.currentSampleRate) / 1_000_000));
+          const count = Math.min(8, Math.max(1, lost));
+          for (let i = 0; i < count; i++) {
+            const concealed = this.decoder.conceal(frameSamples);
+            this.enqueueDecodedFrame(concealed.channels, undefined, undefined);
+          }
+          this.flushDecodedBatch();
         }
       },
       onArrivalGap: (gapMs: number) => this.handleArrivalGap(gapMs),
+      onClockOffset: (offsetMs: number) => this.applyClockOffset(offsetMs),
       onAbrSwitch: (info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }) => {
         this.currentBitrateKbps = Math.round(info.toBandwidth / 1000);
+        this.clearBackCache();
         this.videoPlayer?.resetForSeek();
         this.listeners.abrSwitch?.(info);
       },
@@ -1381,11 +1574,17 @@ export class WaveyPlayerEngine {
         sampleRate: this.currentSampleRate,
         channels: this.currentChannels,
         frameUs: this.currentFrameUs,
+        ...(this.measuredEdgeRttMs > 0 ? { edgeRttMs: this.measuredEdgeRttMs } : {}),
         ...(cfg.fetchImpl ? { fetchImpl: cfg.fetchImpl } : {}),
         sink,
       });
     }
     return null;
+  }
+
+  private getCoalesceThreshold(): number {
+    // Micro-epochs (<= 2 ms, e.g. 1 ms 48-sample Opus) coalesce at 96 samples (2 ms) to save +2 ms latency.
+    return this.currentFrameUs <= 2_000 ? 96 : 192;
   }
 
   private enqueueDecodedFrame(channels: Float32Array[], pubMs?: number, ptsSamples?: number): void {
@@ -1397,9 +1596,7 @@ export class WaveyPlayerEngine {
     }
     this.pushBatchCh.push(channels);
     this.pushBatchFrames += frames;
-    // Coalesce micro-epochs (e.g. 48-sample 1 ms frames) into >= 192-sample (4 ms) chunks
-    // to cut AudioWorklet postMessage overhead by 4x without adding perceptible latency.
-    if (this.pushBatchFrames >= 192) {
+    if (this.pushBatchFrames >= this.getCoalesceThreshold()) {
       this.flushDecodedBatch();
     }
   }
@@ -1425,12 +1622,16 @@ export class WaveyPlayerEngine {
         off += len;
       }
     }
-    this.worklet.port.postMessage({
-      t: 'push',
-      ch: outCh,
-      ...(this.pushBatchPubMs !== undefined ? { pub: this.pushBatchPubMs } : {}),
-      ...(this.pushBatchPts !== undefined ? { pts: this.pushBatchPts } : {}),
-    });
+    const transfer = Array.from(new Set(outCh.map((c) => c.buffer)));
+    this.worklet.port.postMessage(
+      {
+        t: 'push',
+        ch: outCh,
+        ...(this.pushBatchPubMs !== undefined ? { pub: this.pushBatchPubMs } : {}),
+        ...(this.pushBatchPts !== undefined ? { pts: this.pushBatchPts } : {}),
+      },
+      transfer,
+    );
     this.pushBatchCh = [];
     this.pushBatchFrames = 0;
     this.pushBatchPubMs = undefined;
@@ -1443,18 +1644,21 @@ export class WaveyPlayerEngine {
     this.jitterMs = this.jitterMs * 0.85 + diff * 0.15;
 
     // NetEQ-style proactive jitter-envelope sizing:
-    // On wired Ethernet (gaps <= 15 ms), buffer stays ultra-low (45 ms).
-    // On WiFi (e.g. macOS AWDL 95 ms off-channel scans every 525 ms), the very first
-    // observed stall immediately expands targetMs above the stall envelope so the worklet
-    // smoothly time-scales cushion up and absorbs all subsequent stalls with zero underruns.
-    if (this.loopbackTimer || gapMs <= 28 || gapMs > 600) return;
+    // Measure excess gap above nominal frame/part cadence so 25/30fps video never falsely inflates.
+    if (this.loopbackTimer || gapMs > 600) return;
     const now = Date.now();
-    // Ignore startup keyframe-join gaps during the first 1.5s so low-latency UDP/QUIC
-    // buffers don't permanently inflate before steady streaming begins.
-    if (this.connectStartedAt > 0 && now - this.connectStartedAt < 1500) return;
-    if (gapMs >= this.peakGapMs || now - this.peakGapAt > 15_000) {
-      this.peakGapMs = gapMs;
+    // Ignore startup keyframe-join gaps until 1.5s after audio actually starts playing.
+    if (this.firstPlayingAt === 0 || now - this.firstPlayingAt < 1500) return;
+
+    const hasVideo = (this.videoPlayer?.getStats().decodedFrames ?? 0) > 0;
+    const expectedPartMs = hasVideo ? Math.max(this.currentFrameUs / 1000, 33.33) : Math.max(1, this.currentFrameUs / 1000);
+    const excessGapMs = Math.max(0, gapMs - expectedPartMs);
+    if (excessGapMs <= 20) return;
+
+    if (excessGapMs >= this.peakGapMs || now - this.peakGapAt > 15_000) {
+      this.peakGapMs = excessGapMs;
       this.peakGapAt = now;
+      this.lastPeakDecayAt = now;
     }
     const r = BUFFER_RECIPES[this.bufferProfile];
     const maxCapMs = this.recipeCapMs();
@@ -1462,15 +1666,34 @@ export class WaveyPlayerEngine {
     if (desiredMs > this.targetMs) {
       this.targetMs = desiredMs;
       this.pushRecipeToWorklet();
-    } else if (
-      this.bufferProfile === 'adaptive' &&
-      now - this.lastUnderrunAt > 12_000 &&
-      now - this.lastCalmRelaxAt > 12_000
-    ) {
+    }
+  }
+
+  /** Smoothly decays peakGapMs and relaxes targetMs back toward floorMs during calm stretches (both adaptive & ultra-low). */
+  private relaxBufferIfCalm(now: number): void {
+    if (this.loopbackTimer || (this.bufferProfile !== 'adaptive' && this.bufferProfile !== 'ultra-low')) return;
+    if (this.firstPlayingAt === 0 || now - this.firstPlayingAt < 1500) return;
+
+    // Exponentially decay peakGapMs when calm so stale Wi-Fi/GC spikes never lock buffer depth forever.
+    if (this.peakGapMs > 0 && now - this.peakGapAt >= 3_000) {
+      const refAt = Math.max(this.peakGapAt, this.lastPeakDecayAt);
+      const elapsed = now - refAt;
+      if (elapsed >= 3_000) {
+        const steps = Math.floor(elapsed / 3_000);
+        const factor = now - this.peakGapAt >= 12_000 ? 0.65 : 0.85;
+        this.peakGapMs *= Math.pow(factor, steps);
+        if (this.peakGapMs < 1) this.peakGapMs = 0;
+        this.lastPeakDecayAt = refAt + steps * 3_000;
+      }
+    }
+
+    if (now - this.lastUnderrunAt >= 12_000 && now - this.peakGapAt >= 12_000 && now - this.lastCalmRelaxAt >= 6_000) {
       const floorMs = this.recipeInitMs(this.activeTransport?.kind ?? 'll-hls');
-      const calmTarget = Math.max(floorMs, Math.ceil(this.peakGapMs + r.headroomMs));
-      if (this.targetMs > calmTarget + 10) {
-        this.targetMs = Math.max(calmTarget, this.targetMs - 10);
+      const r = BUFFER_RECIPES[this.bufferProfile];
+      const calmTarget = this.peakGapMs > 1 ? Math.max(floorMs, Math.ceil(this.peakGapMs + r.headroomMs)) : floorMs;
+      if (this.targetMs > calmTarget) {
+        const stepMs = 15;
+        this.targetMs = Math.max(calmTarget, this.targetMs - stepMs);
         this.lastCalmRelaxAt = now;
         this.pushRecipeToWorklet();
       }
@@ -1493,6 +1716,7 @@ export class WaveyPlayerEngine {
 
   private decodeAndEnqueueAudioUnits(units: EncodedAudioUnit[]): void {
     if (!this.decoder) return;
+    const threshold = this.getCoalesceThreshold();
 
     for (const unit of units) {
       const syncFrames = this.decoder.decodeSync(unit);
@@ -1506,33 +1730,45 @@ export class WaveyPlayerEngine {
         for (const f of frames) {
           this.enqueueDecodedFrame(f.channels, f.publishedMs, f.ptsSamples);
         }
-        if (this.pushBatchFrames >= 192 || units.length > 1) {
+        if (this.pushBatchFrames >= threshold || units.length > 1) {
           this.flushDecodedBatch();
         }
       });
     }
-    if (this.pushBatchFrames >= 192 || units.length > 1) {
+    if (this.pushBatchFrames >= threshold || units.length > 1) {
       this.flushDecodedBatch();
     }
   }
 
   private handleWorkletStats(m: WorkletStatsMessage): void {
     if (m.t !== 'stats') return;
-    if (m.state === 'playing' && this.state !== 'playing') this.setState('playing');
-    if (m.playingPts !== undefined) this.lastAudioPtsSamples = m.playingPts;
+    const now = Date.now();
+    if (m.state === 'playing') {
+      if (this.firstPlayingAt === 0) this.firstPlayingAt = now;
+      if (this.state !== 'playing') this.setState('playing');
+    }
+    if (m.playingPts !== undefined) {
+      this.lastAudioPtsSamples = m.playingPts;
+      this.lastStatsCtxTime = this.ctx ? this.ctx.currentTime : performance.now() / 1000;
+      this.lastStatsRate = typeof m.rate === 'number' && Number.isFinite(m.rate) && m.rate > 0 ? m.rate : 1.0;
+    }
 
-    // Self-healing fallback: if an underrun still occurs, expand cushion cleanly within recipe bounds.
+    // Self-healing fallback: if an underrun occurs after startup grace, expand cushion cleanly within recipe bounds.
     if (m.underruns > this.lastUnderruns && !this.loopbackTimer) {
       this.lastUnderruns = m.underruns;
-      this.lastUnderrunAt = Date.now();
-      const r = BUFFER_RECIPES[this.bufferProfile];
-      const maxCapMs = this.recipeCapMs();
-      const nextTarget = Math.min(maxCapMs, Math.max(this.targetMs + 35, Math.ceil(this.peakGapMs + r.headroomMs)));
-      if (nextTarget > this.targetMs) {
-        this.targetMs = nextTarget;
-        this.pushRecipeToWorklet();
+      if (this.firstPlayingAt > 0 && now - this.firstPlayingAt >= 1500) {
+        this.lastUnderrunAt = now;
+        const r = BUFFER_RECIPES[this.bufferProfile];
+        const maxCapMs = this.recipeCapMs();
+        const nextTarget = Math.min(maxCapMs, Math.max(this.targetMs + 35, Math.ceil(this.peakGapMs + r.headroomMs)));
+        if (nextTarget > this.targetMs) {
+          this.targetMs = nextTarget;
+          this.pushRecipeToWorklet();
+        }
       }
     }
+
+    this.relaxBufferIfCalm(now);
     this.listeners.meter?.(m.meter);
 
     const bufferMs = Math.round((m.buffered * 1000) / this.currentSampleRate);
@@ -1578,10 +1814,17 @@ export class WaveyPlayerEngine {
   }
 }
 
-export function transportOrder(pref: TransportPreference): TransportKind[] {
+export function transportOrder(
+  pref: TransportPreference,
+  opts?: { edgeRttMs?: number; bitrateKbps?: number },
+): TransportKind[] {
   if (pref === 'webtransport') return ['webtransport'];
   if (pref === 'webrtc-udp') return ['webrtc-udp'];
   if (pref === 'll-hls') return ['ll-hls'];
+  // Avoid single-SCTP WebRTC DataChannel for high-RTT high-bitrate video (rtc-sctp NewReno cwnd cliff).
+  if ((opts?.edgeRttMs ?? 0) > 50 && (opts?.bitrateKbps ?? 0) > 4000) {
+    return ['webtransport', 'll-hls'];
+  }
   // Lowest-latency ladder: QUIC UDP -> WebRTC Unreliable DataChannel UDP -> Custom LL-HLS
   return ['webtransport', 'webrtc-udp', 'll-hls'];
 }

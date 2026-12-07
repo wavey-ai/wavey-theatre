@@ -12,6 +12,8 @@ export interface EncodedAudioUnit {
   frames: number;
   /** Only set when codec === 'pcm'. */
   pcmFormat?: AudioSampleFormat;
+  /** Optional raw codec-specific AudioSpecificConfig bytes (e.g. parsed from fMP4 `esds`). */
+  audioConfig?: Uint8Array;
   /** Publisher wall-clock Unix ms (for glass-to-ear latency). */
   publishedMs?: number;
   /** 48 kHz sample PTS (for Same-Beat sync). */
@@ -38,6 +40,7 @@ export interface TransportSink {
   onAbrSwitch?(info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }): void;
   onAbrState?(info: AbrTelemetry): void;
   onServerDvrWindow?(seconds: number): void;
+  onClockOffset?(offsetMs: number): void;
 }
 
 export interface MediaTransport {
