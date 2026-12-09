@@ -587,7 +587,8 @@ export function demuxFmp4Fragments(bytes: Uint8Array, init?: ParsedInitSegment):
                   ptsBig,
                   duration,
                   isKeyframe,
-                  data: bytes.subarray(offset, offset + size),
+                  // Copy sample payload so back-cache entries never pin entire multi-part HTTP response ArrayBuffers.
+                  data: bytes.slice(offset, offset + size),
                 });
                 offset += size;
                 dtsBig += BigInt(duration);

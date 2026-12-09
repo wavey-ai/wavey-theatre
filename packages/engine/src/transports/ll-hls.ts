@@ -962,9 +962,20 @@ export class CustomLlHlsLane implements MediaTransport {
           const prevBw = this.abr.currentVariant?.bandwidth ?? 0;
           const decision = this.abr.observe(bytes.byteLength, bodyMs);
           if (decision?.switched) {
+            const nextUrl = resolvePartUrl(this.masterUrl, decision.variant.uri);
+            // Pre-fetch the target rendition's playlist BEFORE aborting the current rendition so
+            // audio never starves during the playlist RTT!
+            let nextPl: ParsedMediaPlaylist | null = null;
+            try {
+              nextPl = await this.fetchPlaylist(nextUrl, signal);
+            } catch {
+              // Ignore failed prefetch; stay smoothly on current rendition
+            }
+            if (!nextPl || this.stopped || signal.aborted || gen !== this.loopGen) {
+              continue;
+            }
             cancelAll();
             const nextLoop = this.resetLoopAbort();
-            const nextUrl = resolvePartUrl(this.masterUrl, decision.variant.uri);
             this.mediaPlaylistUrl = nextUrl;
             this.initSegment = undefined;
             this.loadedMapUrl = '';
@@ -976,7 +987,6 @@ export class CustomLlHlsLane implements MediaTransport {
               reason: decision.reason,
             });
             try {
-              const nextPl = await this.fetchPlaylist(nextUrl, nextLoop.signal);
               if (!this.stopped && nextLoop.gen === this.loopGen) {
                 await this.startLiveFromPlaylist(nextPl, nextLoop);
               }

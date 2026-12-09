@@ -6,6 +6,7 @@ import {
   Vep1Reassembler,
   VideoCodecId,
   WaveyAudioDecoder,
+  WaveyVideoPlayer,
   buildInitSegment,
   buildMediaFragment,
   concatBytes,
@@ -420,5 +421,113 @@ describe('Real local HTTP Custom LL-HLS Server (Master ABR + MAP + Blocking Relo
     expect(concealed.frames).toBe(48);
     expect(concealed.channels[0]?.[0]).toBeCloseTo(4096 / 32768, 4);
     dec.close();
+  });
+
+  it('WaveyVideoPlayer never livelocks when audio lags +800ms behind video and closes 100% of VideoFrames', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevVD = g['VideoDecoder'];
+    const prevEVC = g['EncodedVideoChunk'];
+
+    let createdFrames = 0;
+    let closedFrames = 0;
+    let activeFrames = 0;
+    let maxActiveFrames = 0;
+
+    class FakeEncodedVideoChunk {
+      type: string;
+      timestamp: number;
+      data: Uint8Array;
+      constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.data = init.data;
+      }
+    }
+
+    class FakeVideoDecoder {
+      state: 'unconfigured' | 'configured' | 'closed' = 'unconfigured';
+      decodeQueueSize = 0;
+      private out: (f: unknown) => void;
+      constructor(init: { output: (f: unknown) => void }) {
+        this.out = init.output;
+      }
+      configure() {
+        this.state = 'configured';
+      }
+      decode(chunk: FakeEncodedVideoChunk) {
+        createdFrames += 1;
+        activeFrames += 1;
+        if (activeFrames > maxActiveFrames) maxActiveFrames = activeFrames;
+        let closed = false;
+        this.out({
+          timestamp: chunk.timestamp,
+          displayWidth: 3840,
+          displayHeight: 2160,
+          codedWidth: 3840,
+          codedHeight: 2160,
+          close() {
+            if (!closed) {
+              closed = true;
+              closedFrames += 1;
+              activeFrames -= 1;
+            }
+          },
+        });
+      }
+      close() {
+        this.state = 'closed';
+      }
+    }
+
+    g['VideoDecoder'] = FakeVideoDecoder;
+    g['EncodedVideoChunk'] = FakeEncodedVideoChunk;
+
+    let drawn = 0;
+    const fakeCanvas = {
+      width: 1280,
+      height: 720,
+      getContext: () => ({
+        fillStyle: '',
+        fillRect: () => {},
+        drawImage: () => {
+          drawn += 1;
+        },
+      }),
+    } as unknown as HTMLCanvasElement;
+
+    // Simulate audio clock running continuously 800ms behind video PTS (the exact A/V livelock trap!)
+    let currentVideoPtsUs = 10_000_000;
+    const player = new WaveyVideoPlayer({
+      canvas: fakeCanvas,
+      getAudioClockUs: () => currentVideoPtsUs - 800_000,
+    });
+
+    try {
+      for (let i = 0; i < 30; i++) {
+        currentVideoPtsUs = 10_000_000 + i * 40_000;
+        player.push({
+          codec: 'avc1.640033',
+          isKeyframe: i === 0 || i % 25 === 0,
+          ptsUs: currentVideoPtsUs,
+          width: 3840,
+          height: 2160,
+          data: new Uint8Array([0, 0, 0, 1, 0x65]),
+        });
+        await new Promise((r) => setTimeout(r, 12));
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      const stats = player.getStats();
+      expect(stats.renderedFrames).toBeGreaterThanOrEqual(10);
+      expect(drawn).toBeGreaterThanOrEqual(10);
+      // 4K queue cap must keep live unclosed GPU surfaces strictly <= 4 (never starving VideoToolbox!)
+      expect(maxActiveFrames).toBeLessThanOrEqual(4);
+    } finally {
+      player.stop();
+      g['VideoDecoder'] = prevVD;
+      g['EncodedVideoChunk'] = prevEVC;
+    }
+    // 100% of VideoFrames must be closed — zero GPU surface leaks!
+    expect(closedFrames).toBe(createdFrames);
+    expect(activeFrames).toBe(0);
   });
 });

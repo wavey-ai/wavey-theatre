@@ -1034,3 +1034,34 @@ describe('[P2-02] [P2-03] [P2-04] [P0-12] fMP4 BigInt tfdt v1, esds, AudioDecode
     }
   });
 });
+
+describe('Edge-seeking Adaptive buffer profile & 3-gear catch-up', () => {
+  it('engages Gear 1 (fastRate), Gear 1.5 (1.015x), and Gear 2 (1.035x) to fight back to the live edge', () => {
+    const ring = new PlanarRing(2, 48_000 * 3);
+    const target = Math.round((75 * 48_000) / 1000); // 3600 frames (75 ms)
+    const slack = Math.round((80 * 48_000) / 1000); // 3840 frames (80 ms)
+    const hardOver = Math.round((140 * 48_000) / 1000); // 6720 frames (140 ms)
+    const ctl = new PlayoutController(target, slack, 0.996, 1.006, hardOver);
+    const out = [new Float32Array(128), new Float32Array(128)];
+
+    // Gear 1: +25 ms above target (below half-slack) -> 1.006x
+    const g1 = target + 1200;
+    ring.write([new Float32Array(g1).fill(0.1), new Float32Array(g1).fill(0.1)], g1);
+    ctl.render(ring, out, 128);
+    expect(ctl.lastRate).toBeCloseTo(1.006, 5);
+
+    // Gear 1.5: +50 ms above target (> half-slack, <= maxAllowed) -> 1.015x
+    ring.clear();
+    const g15 = target + 2400;
+    ring.write([new Float32Array(g15).fill(0.1), new Float32Array(g15).fill(0.1)], g15);
+    ctl.render(ring, out, 128);
+    expect(ctl.lastRate).toBeCloseTo(1.015, 5);
+
+    // Gear 2: +95 ms above target (> maxAllowed, <= hardLimit) -> 1.035x
+    ring.clear();
+    const g2 = target + slack + 720;
+    ring.write([new Float32Array(g2).fill(0.1), new Float32Array(g2).fill(0.1)], g2);
+    ctl.render(ring, out, 128);
+    expect(ctl.lastRate).toBeCloseTo(1.035, 5);
+  });
+});

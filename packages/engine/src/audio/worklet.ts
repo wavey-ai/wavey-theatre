@@ -179,17 +179,23 @@ class PlayoutController {
     }
     let got;
     const deficit = this.target - ring.size;
-    if (this.slowRate < 0.9999 && deficit > 960 && ring.size >= frames + 4) {
-      // Recipe-controlled gentle cushion growth (Adaptive: 0.9985x = +-2.6 cents inaudible; Ultra-Low: 0.988x).
+    const midAllowed = this.target + Math.max(1920, Math.round(this.slack * 0.5));
+    if (this.slowRate < 0.9999 && deficit > 720 && ring.size >= frames + 4) {
+      // Recipe-controlled gentle cushion growth (Adaptive: 0.996x; Ultra-Low: 0.988x).
       this.lastRate = this.slowRate;
       got = ring.readResampled(outputs, frames, this.slowRate, this.fracRef);
     } else if (this.fastRate > 1.0001 && ring.size > maxAllowed && ring.size >= frames + 8) {
-      // Second catch-up gear above maxAllowed: drains startup/burst excess cleanly without clicking.
-      const gear2Rate = Math.max(this.fastRate, 1.025);
+      // Gear 2 above maxAllowed: brisk smooth edge-chase (1.035x drains 35 ms/s cleanly without clicks).
+      const gear2Rate = Math.max(this.fastRate, 1.035);
       this.lastRate = gear2Rate;
       got = ring.readResampled(outputs, frames, gear2Rate, this.fracRef);
-    } else if (this.fastRate > 1.0001 && ring.size > this.target + 960 && ring.size >= frames + 8) {
-      // Recipe-controlled gentle catch-up whenever > +20 ms above target (Adaptive: 1.0015x; Ultra-Low: 1.012x).
+    } else if (this.fastRate > 1.0001 && ring.size > midAllowed && ring.size >= frames + 8) {
+      // Gear 1.5 above target + half-slack: fights back toward live edge (1.015x drains 15 ms/s).
+      const gear15Rate = Math.max(this.fastRate, 1.015);
+      this.lastRate = gear15Rate;
+      got = ring.readResampled(outputs, frames, gear15Rate, this.fracRef);
+    } else if (this.fastRate > 1.0001 && ring.size > this.target + 720 && ring.size >= frames + 8) {
+      // Gear 1 whenever > +15 ms above target (Adaptive: 1.006x; Ultra-Low: 1.012x).
       this.lastRate = this.fastRate;
       got = ring.readResampled(outputs, frames, this.fastRate, this.fracRef);
     } else {

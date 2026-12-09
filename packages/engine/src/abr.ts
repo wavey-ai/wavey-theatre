@@ -18,6 +18,8 @@ export interface AbrConfig {
    * `'highest'` pins the highest-resolution (e.g. 4K / 2160p) variant immediately.
    */
   defaultManual?: 'highest' | number;
+  /** Optional maximum vertical resolution (e.g. 1080) for Auto ABR; manual selection still overrides. */
+  maxAutoHeight?: number;
   now?: () => number;
 }
 
@@ -34,6 +36,7 @@ export class AbrController {
   private readonly safety: number;
   private readonly upCooldownMs: number;
   private readonly downCooldownMs: number;
+  private readonly maxAutoHeight: number | undefined;
   private readonly now: () => number;
   private fastBps: number;
   private slowBps: number;
@@ -48,6 +51,7 @@ export class AbrController {
     this.safety = cfg.safetyFactor ?? 0.78;
     this.upCooldownMs = cfg.stepUpCooldownMs ?? 3000;
     this.downCooldownMs = cfg.stepDownCooldownMs ?? 600;
+    this.maxAutoHeight = cfg.maxAutoHeight;
     this.now = cfg.now ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()));
     const init = cfg.initialBps ?? 10_000_000;
     this.fastBps = init;
@@ -198,7 +202,11 @@ export class AbrController {
     const budget = estBps * this.safety;
     let best = 0;
     for (let i = 0; i < this.variants.length; i++) {
-      if (this.variants[i]!.bandwidth <= budget) best = i;
+      const v = this.variants[i]!;
+      if (this.maxAutoHeight !== undefined && v.height !== undefined && v.height > this.maxAutoHeight) {
+        continue;
+      }
+      if (v.bandwidth <= budget) best = i;
     }
     return best;
   }

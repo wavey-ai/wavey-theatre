@@ -64,6 +64,7 @@ export interface EngineListeners {
   telemetry?: (telemetry: SignalPathTelemetry) => void;
   meter?: (meter: AudioMeterFrame) => void;
   error?: (err: Error) => void;
+  audioBlocked?: (blocked: boolean) => void;
   edgeSwitch?: (info: { from?: string; to: string; transport: TransportKind; reason: string }) => void;
   abrSwitch?: (info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }) => void;
 }
@@ -93,18 +94,18 @@ export const BUFFER_RECIPES: Readonly<Record<BufferProfile, BufferRecipeSpec>> =
     slowRate: 0.988,
     fastRate: 1.012,
   },
-  // Adaptive Stable (default for music & video): pitch-locked ±0.15% (±2.6 cents, inaudible!),
-  // adapts up on jitter bursts and relaxes slowly during calm stretches.
+  // Edge-Seeking Adaptive (default): fights to stay pinned to the live edge,
+  // expands immediately on real jitter/underruns, and hunts back down as soon as the link settles.
   adaptive: {
-    udpInitMs: 65,
-    hlsInitMs: 180,
-    udpCapMs: 420,
-    hlsCapMs: 650,
-    slackMs: 220,
-    hardOverMs: 280,
-    headroomMs: 55,
-    slowRate: 0.9985,
-    fastRate: 1.0015,
+    udpInitMs: 32,
+    hlsInitMs: 75,
+    udpCapMs: 320,
+    hlsCapMs: 480,
+    slackMs: 80,
+    hardOverMs: 140,
+    headroomMs: 35,
+    slowRate: 0.996,
+    fastRate: 1.006,
   },
   // Broadcast / Hi-Fi Zero-Warp: strict 1.000x sample-exact clock (zero speed-up or slow-down ever).
   stable: {
@@ -121,7 +122,7 @@ export const BUFFER_RECIPES: Readonly<Record<BufferProfile, BufferRecipeSpec>> =
 };
 
 export const MAX_DVR_WINDOW_SEC = 30;
-export const MAX_BACK_CACHE_BYTES = 48 * 1024 * 1024;
+export const MAX_BACK_CACHE_BYTES = 24 * 1024 * 1024;
 const EDGE_FAILOVER_COOLDOWN_MS = 30_000;
 
 interface BackCacheEntry {
@@ -188,6 +189,7 @@ export class WaveyPlayerEngine {
   private measuredEdgeRttMs = 0;
   private lastCalmRelaxAt = Date.now();
   private lastUnderrunAt = 0;
+  private lastAbrSwitchAt = 0;
   private connectStartedAt = 0;
   private firstPlayingAt = 0;
   private lastUnderruns = 0;
@@ -219,6 +221,7 @@ export class WaveyPlayerEngine {
   private preservingFailedOrigins = false;
   private activeConnectCfg: ConnectConfig | undefined;
   private abrState: AbrTelemetry | undefined;
+  private suspendedTelemetryTimer: ReturnType<typeof setInterval> | undefined;
 
   on(listeners: EngineListeners): () => void {
     this.listeners = { ...this.listeners, ...listeners };
@@ -271,20 +274,31 @@ export class WaveyPlayerEngine {
     if (kind === 'loopback' || this.measuredEdgeRttMs <= 0) return 0;
     const rtt = this.measuredEdgeRttMs;
     if (kind === 'll-hls') {
-      if (this.bufferProfile === 'ultra-low') return Math.round(rtt * 1.25) + 40;
+      if (this.bufferProfile === 'ultra-low') return Math.round(rtt * 1.15) + 30;
       if (this.bufferProfile === 'stable') return Math.round(rtt * 3.0) + 220;
-      return Math.round(rtt * 2.0) + 100;
+      return Math.round(rtt * 1.25) + 40;
     }
     // FEC-protected unreliable UDP (webtransport / webrtc-udp): 0-RTT FEC heals without adding RTT jitter.
-    if (this.bufferProfile === 'ultra-low') return Math.min(75, Math.round(rtt * 0.35));
+    if (this.bufferProfile === 'ultra-low') return Math.min(70, Math.round(rtt * 0.3));
     if (this.bufferProfile === 'stable') return Math.round(rtt * 1.5) + 80;
-    return Math.min(130, Math.round(rtt * 0.5) + 20);
+    return Math.min(95, Math.round(rtt * 0.35) + 10);
   }
 
   private recipeInitMs(kind: TransportKind): number {
     if (kind === 'loopback') return 36;
     const r = BUFFER_RECIPES[this.bufferProfile];
-    const base = kind === 'll-hls' ? r.hlsInitMs : r.udpInitMs;
+    let base = kind === 'll-hls' ? r.hlsInitMs : r.udpInitMs;
+    // Mobile Wi-Fi radios (iOS/Android) use ~100ms DTIM beacon sleep intervals; add a small 30ms shield
+    // in Adaptive LL-HLS on coarse-pointer phones so routine Wi-Fi wake bursts never trigger audio underruns.
+    if (
+      kind === 'll-hls' &&
+      this.bufferProfile === 'adaptive' &&
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches
+    ) {
+      base = Math.max(base, 105);
+    }
     return Math.max(base, this.rttFloorBoostMs(kind));
   }
 
@@ -661,19 +675,22 @@ export class WaveyPlayerEngine {
     }
     this.backCacheBytes += addedBytes;
 
-    // Evict entries older than 32s OR exceeding 48 MiB byte cap using O(1) head index (periodic compaction).
+    // Evict entries older than 32s OR exceeding 24 MiB byte cap and release buffer references promptly.
     const cutoff = now - (MAX_DVR_WINDOW_SEC + 2) * 1000;
     while (
       this.backCache.length - this.backCacheHead > 1 &&
       (this.backCache[this.backCacheHead]!.atMs < cutoff || this.backCacheBytes > MAX_BACK_CACHE_BYTES)
     ) {
-      this.backCacheBytes = Math.max(0, this.backCacheBytes - this.backCache[this.backCacheHead]!.bytes);
+      const evicted = this.backCache[this.backCacheHead]!;
+      this.backCacheBytes = Math.max(0, this.backCacheBytes - evicted.bytes);
+      evicted.audioUnits = [];
+      evicted.videoUnits = [];
       this.backCacheHead += 1;
     }
     if (this.dvrMode === 'cache' && this.dvrCacheCursor < this.backCacheHead) {
       this.dvrCacheCursor = this.backCacheHead;
     }
-    if (this.backCacheHead >= 256 && this.backCacheHead * 2 >= this.backCache.length) {
+    if (this.backCacheHead >= 64 && this.backCacheHead * 2 >= this.backCache.length) {
       this.backCache = this.backCache.slice(this.backCacheHead);
       if (this.dvrMode === 'cache') {
         this.dvrCacheCursor = Math.max(0, this.dvrCacheCursor - this.backCacheHead);
@@ -1199,6 +1216,10 @@ export class WaveyPlayerEngine {
     }
     this.activeConnectCfg = undefined;
     this.abrState = undefined;
+    if (this.suspendedTelemetryTimer) {
+      clearInterval(this.suspendedTelemetryTimer);
+      this.suspendedTelemetryTimer = undefined;
+    }
     if (this.loopbackTimer) {
       clearInterval(this.loopbackTimer);
       this.loopbackTimer = undefined;
@@ -1214,6 +1235,8 @@ export class WaveyPlayerEngine {
     this.firstPlayingAt = 0;
     this.lastPeakDecayAt = 0;
     this.lastUnderruns = 0;
+    this.lastUnderrunAt = 0;
+    this.lastAbrSwitchAt = 0;
     this.jitterMs = 0;
     this.lastGapMs = 0;
     this.peakGapMs = 0;
@@ -1234,6 +1257,7 @@ export class WaveyPlayerEngine {
       void this.ctx.close().catch(() => undefined);
       this.ctx = undefined;
     }
+    this.listeners.audioBlocked?.(false);
     if (this.state !== 'idle') this.setState('stopped');
   }
 
@@ -1253,11 +1277,41 @@ export class WaveyPlayerEngine {
     const AudioCtx = (globalThis as { AudioContext?: typeof AudioContext }).AudioContext;
     if (!AudioCtx) return;
 
+    // On iOS Safari, switch AudioSession to 'playback' so audio plays even if the physical ringer switch is muted.
+    try {
+      const nav = navigator as unknown as { audioSession?: { type?: string } };
+      if (nav?.audioSession && nav.audioSession.type !== 'playback') {
+        nav.audioSession.type = 'playback';
+      }
+    } catch {
+      // ignore on browsers without Navigator.audioSession
+    }
+
     const ctx = new AudioCtx({ sampleRate: this.currentSampleRate, latencyHint: 'interactive' });
     this.ctx = ctx;
+    const emitBlocked = () => {
+      if (this.ctx === ctx) {
+        const blocked = ctx.state !== 'running';
+        this.listeners.audioBlocked?.(blocked);
+        if (blocked) {
+          if (!this.suspendedTelemetryTimer) {
+            this.suspendedTelemetryTimer = setInterval(() => this.emitSnapshotTelemetry(), 200);
+          }
+        } else if (this.suspendedTelemetryTimer) {
+          clearInterval(this.suspendedTelemetryTimer);
+          this.suspendedTelemetryTimer = undefined;
+        }
+      }
+    };
+    ctx.addEventListener?.('statechange', emitBlocked);
     if (ctx.state === 'suspended') {
-      await ctx.resume().catch(() => undefined);
+      // Bound resume() wait so autoplay on page navigation never hangs when a browser requires a gesture for audio.
+      await Promise.race([
+        ctx.resume().catch(() => undefined),
+        new Promise<void>((r) => setTimeout(r, 150)),
+      ]);
     }
+    emitBlocked();
 
     const blob = new Blob([buildWorkletSource()], { type: 'application/javascript' });
     const url = URL.createObjectURL(blob);
@@ -1329,12 +1383,51 @@ export class WaveyPlayerEngine {
     throw lastErr ?? new Error('No compatible transport could connect to any edge');
   }
 
+  /** Resumes a suspended AudioContext after browser autoplay gating and aligns worklet to the live edge. */
+  async resumeAudio(): Promise<boolean> {
+    const ctx = this.ctx;
+    if (!ctx) return false;
+    try {
+      const nav = navigator as unknown as { audioSession?: { type?: string } };
+      if (nav?.audioSession && nav.audioSession.type !== 'playback') {
+        nav.audioSession.type = 'playback';
+      }
+    } catch {
+      // ignore
+    }
+    const wasSuspended = ctx.state !== 'running';
+    if (wasSuspended) {
+      // iOS WebKit synchronous gesture unlock: kick a 1-sample silent source + call resume() before any await.
+      try {
+        if (typeof ctx.createBuffer === 'function' && typeof ctx.createBufferSource === 'function') {
+          const src = ctx.createBufferSource();
+          src.buffer = ctx.createBuffer(1, 1, ctx.sampleRate || 48_000);
+          src.connect(ctx.destination);
+          src.start(0);
+        }
+      } catch {
+        // ignore
+      }
+      await Promise.race([
+        ctx.resume().catch(() => undefined),
+        new Promise<void>((r) => setTimeout(r, 400)),
+      ]);
+    }
+    const running = ctx.state === 'running';
+    if (running && wasSuspended) {
+      this.worklet?.port.postMessage({ t: 'reset' });
+    }
+    this.listeners.audioBlocked?.(!running);
+    return running;
+  }
+
   private ensureVideoPlayer(): WaveyVideoPlayer {
     if (!this.videoPlayer) {
       this.videoPlayer = new WaveyVideoPlayer({
         canvas: this.videoCanvas,
         getAudioClockUs: () => {
           if (this.lastAudioPtsSamples === null) return null;
+          if (this.ctx && this.ctx.state !== 'running') return null;
           const basePtsUs = (this.lastAudioPtsSamples * 1_000_000) / this.currentSampleRate;
           if (!this.ctx) return Math.round(basePtsUs);
           const elapsedSec = Math.max(0, Math.min(0.25, this.ctx.currentTime - this.lastStatsCtxTime));
@@ -1470,12 +1563,26 @@ export class WaveyPlayerEngine {
       onClockOffset: (offsetMs: number) => this.applyClockOffset(offsetMs),
       onAbrSwitch: (info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }) => {
         this.currentBitrateKbps = Math.round(info.toBandwidth / 1000);
+        this.lastAbrSwitchAt = Date.now();
+        this.peakGapMs = 0;
+        this.lastPeakDecayAt = 0;
         this.clearBackCache();
         this.videoPlayer?.resetForSeek();
+        if (info.toBandwidth > info.fromBandwidth) {
+          const floorMs = this.recipeInitMs(this.activeTransport?.kind ?? 'll-hls');
+          if (this.targetMs > floorMs + 40) {
+            this.targetMs = floorMs + 40;
+            this.pushRecipeToWorklet();
+          }
+        }
+        // Trim excess audio gently instead of hard-resetting to silence, eliminating ABR switch audio dropouts.
+        const keepFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
+        this.worklet?.port.postMessage({ t: 'trim', keep: keepFrames });
         this.listeners.abrSwitch?.(info);
       },
       onAbrState: (info: AbrTelemetry) => {
         this.abrState = info;
+        this.emitSnapshotTelemetry();
       },
       onServerDvrWindow: (seconds: number) => {
         this.serverDvrWindowSec = Math.max(0, Math.min(MAX_DVR_WINDOW_SEC, seconds));
@@ -1519,12 +1626,26 @@ export class WaveyPlayerEngine {
       onClockOffset: (offsetMs: number) => this.applyClockOffset(offsetMs),
       onAbrSwitch: (info: { fromBandwidth: number; toBandwidth: number; estimatedBps: number; reason: string }) => {
         this.currentBitrateKbps = Math.round(info.toBandwidth / 1000);
+        this.lastAbrSwitchAt = Date.now();
+        this.peakGapMs = 0;
+        this.lastPeakDecayAt = 0;
         this.clearBackCache();
         this.videoPlayer?.resetForSeek();
+        if (info.toBandwidth > info.fromBandwidth) {
+          const floorMs = this.recipeInitMs(this.activeTransport?.kind ?? 'll-hls');
+          if (this.targetMs > floorMs + 40) {
+            this.targetMs = floorMs + 40;
+            this.pushRecipeToWorklet();
+          }
+        }
+        // Trim excess audio gently instead of hard-resetting to silence, eliminating ABR switch audio dropouts.
+        const keepFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
+        this.worklet?.port.postMessage({ t: 'trim', keep: keepFrames });
         this.listeners.abrSwitch?.(info);
       },
       onAbrState: (info: AbrTelemetry) => {
         this.abrState = info;
+        this.emitSnapshotTelemetry();
       },
       onServerDvrWindow: (seconds: number) => {
         this.serverDvrWindowSec = Math.max(0, Math.min(MAX_DVR_WINDOW_SEC, seconds));
@@ -1647,52 +1768,57 @@ export class WaveyPlayerEngine {
     // Measure excess gap above nominal frame/part cadence so 25/30fps video never falsely inflates.
     if (this.loopbackTimer || gapMs > 600) return;
     const now = Date.now();
-    // Ignore startup keyframe-join gaps until 1.5s after audio actually starts playing.
+    // Ignore startup keyframe-join gaps (1.5s) and intentional ABR rendition-switch pauses (2.0s).
     if (this.firstPlayingAt === 0 || now - this.firstPlayingAt < 1500) return;
+    if (this.lastAbrSwitchAt > 0 && now - this.lastAbrSwitchAt < 2000) return;
 
     const hasVideo = (this.videoPlayer?.getStats().decodedFrames ?? 0) > 0;
-    const expectedPartMs = hasVideo ? Math.max(this.currentFrameUs / 1000, 33.33) : Math.max(1, this.currentFrameUs / 1000);
+    const expectedPartMs = hasVideo ? Math.max(40, this.currentFrameUs / 1000) : Math.max(1, this.currentFrameUs / 1000);
     const excessGapMs = Math.max(0, gapMs - expectedPartMs);
     if (excessGapMs <= 20) return;
 
-    if (excessGapMs >= this.peakGapMs || now - this.peakGapAt > 15_000) {
-      this.peakGapMs = excessGapMs;
+    const r = BUFFER_RECIPES[this.bufferProfile];
+    const maxCapMs = this.recipeCapMs();
+    const desiredMs = Math.min(maxCapMs, Math.ceil(excessGapMs + r.headroomMs));
+    // Only refresh peakGapAt for genuinely significant spikes (>= 85% of current peak or pushing targetMs higher),
+    // so benign 25-35ms Wi-Fi wiggles never trap calm relaxation when targetMs is already well above them!
+    if (excessGapMs >= this.peakGapMs || (desiredMs > this.targetMs && excessGapMs >= 25)) {
+      this.peakGapMs = Math.max(this.peakGapMs, excessGapMs);
       this.peakGapAt = now;
       this.lastPeakDecayAt = now;
     }
-    const r = BUFFER_RECIPES[this.bufferProfile];
-    const maxCapMs = this.recipeCapMs();
-    const desiredMs = Math.min(maxCapMs, Math.ceil(this.peakGapMs + r.headroomMs));
-    if (desiredMs > this.targetMs) {
-      this.targetMs = desiredMs;
+    const targetFromPeak = Math.min(maxCapMs, Math.ceil(this.peakGapMs + r.headroomMs));
+    if (targetFromPeak > this.targetMs) {
+      this.targetMs = targetFromPeak;
       this.pushRecipeToWorklet();
     }
   }
 
-  /** Smoothly decays peakGapMs and relaxes targetMs back toward floorMs during calm stretches (both adaptive & ultra-low). */
+  /** Aggressively decays peakGapMs and hunts targetMs back down to floorMs during calm stretches. */
   private relaxBufferIfCalm(now: number): void {
     if (this.loopbackTimer || (this.bufferProfile !== 'adaptive' && this.bufferProfile !== 'ultra-low')) return;
     if (this.firstPlayingAt === 0 || now - this.firstPlayingAt < 1500) return;
 
-    // Exponentially decay peakGapMs when calm so stale Wi-Fi/GC spikes never lock buffer depth forever.
-    if (this.peakGapMs > 0 && now - this.peakGapAt >= 3_000) {
+    // Exponentially decay peakGapMs every 2s when calm so transient Wi-Fi/GC spikes never trap latency.
+    if (this.peakGapMs > 0 && now - this.peakGapAt >= 2_000) {
       const refAt = Math.max(this.peakGapAt, this.lastPeakDecayAt);
       const elapsed = now - refAt;
-      if (elapsed >= 3_000) {
-        const steps = Math.floor(elapsed / 3_000);
-        const factor = now - this.peakGapAt >= 12_000 ? 0.65 : 0.85;
+      if (elapsed >= 2_000) {
+        const steps = Math.floor(elapsed / 2_000);
+        const factor = now - this.peakGapAt >= 6_000 ? 0.55 : 0.78;
         this.peakGapMs *= Math.pow(factor, steps);
         if (this.peakGapMs < 1) this.peakGapMs = 0;
-        this.lastPeakDecayAt = refAt + steps * 3_000;
+        this.lastPeakDecayAt = refAt + steps * 2_000;
       }
     }
 
-    if (now - this.lastUnderrunAt >= 12_000 && now - this.peakGapAt >= 12_000 && now - this.lastCalmRelaxAt >= 6_000) {
+    if (now - this.lastUnderrunAt >= 5_000 && now - this.peakGapAt >= 4_000 && now - this.lastCalmRelaxAt >= 2_000) {
       const floorMs = this.recipeInitMs(this.activeTransport?.kind ?? 'll-hls');
       const r = BUFFER_RECIPES[this.bufferProfile];
       const calmTarget = this.peakGapMs > 1 ? Math.max(floorMs, Math.ceil(this.peakGapMs + r.headroomMs)) : floorMs;
       if (this.targetMs > calmTarget) {
-        const stepMs = 15;
+        const over = this.targetMs - calmTarget;
+        const stepMs = over > 120 ? 40 : over > 60 ? 25 : 20;
         this.targetMs = Math.max(calmTarget, this.targetMs - stepMs);
         this.lastCalmRelaxAt = now;
         this.pushRecipeToWorklet();
@@ -1742,9 +1868,22 @@ export class WaveyPlayerEngine {
 
   private handleWorkletStats(m: WorkletStatsMessage): void {
     if (m.t !== 'stats') return;
+    if (this.suspendedTelemetryTimer) {
+      clearInterval(this.suspendedTelemetryTimer);
+      this.suspendedTelemetryTimer = undefined;
+    }
     const now = Date.now();
     if (m.state === 'playing') {
-      if (this.firstPlayingAt === 0) this.firstPlayingAt = now;
+      if (this.firstPlayingAt === 0) {
+        this.firstPlayingAt = now;
+        // Trim any excess audio accumulated during initial keyframe lookback burst so audio starts pinned
+        // right at targetMs (and stays tightly lip-synced with video instead of lagging 400-900ms behind).
+        const startBufMs = (m.buffered * 1000) / this.currentSampleRate;
+        if (startBufMs > this.targetMs + 25) {
+          const keepFrames = Math.round((this.targetMs * this.currentSampleRate) / 1000);
+          this.worklet?.port.postMessage({ t: 'trim', keep: keepFrames });
+        }
+      }
       if (this.state !== 'playing') this.setState('playing');
     }
     if (m.playingPts !== undefined) {
@@ -1753,14 +1892,16 @@ export class WaveyPlayerEngine {
       this.lastStatsRate = typeof m.rate === 'number' && Number.isFinite(m.rate) && m.rate > 0 ? m.rate : 1.0;
     }
 
-    // Self-healing fallback: if an underrun occurs after startup grace, expand cushion cleanly within recipe bounds.
+    // Self-healing fallback: if an underrun occurs after startup/ABR grace, expand cushion cleanly within recipe bounds.
     if (m.underruns > this.lastUnderruns && !this.loopbackTimer) {
       this.lastUnderruns = m.underruns;
-      if (this.firstPlayingAt > 0 && now - this.firstPlayingAt >= 1500) {
+      const inAbrGrace = this.lastAbrSwitchAt > 0 && now - this.lastAbrSwitchAt < 2000;
+      if (!inAbrGrace && this.firstPlayingAt > 0 && now - this.firstPlayingAt >= 1500) {
         this.lastUnderrunAt = now;
         const r = BUFFER_RECIPES[this.bufferProfile];
         const maxCapMs = this.recipeCapMs();
-        const nextTarget = Math.min(maxCapMs, Math.max(this.targetMs + 35, Math.ceil(this.peakGapMs + r.headroomMs)));
+        const bumpMs = this.bufferProfile === 'stable' ? 45 : 25;
+        const nextTarget = Math.min(maxCapMs, Math.max(this.targetMs + bumpMs, Math.ceil(this.peakGapMs + r.headroomMs)));
         if (nextTarget > this.targetMs) {
           this.targetMs = nextTarget;
           this.pushRecipeToWorklet();
@@ -1799,6 +1940,41 @@ export class WaveyPlayerEngine {
       lostUnits: this.lostUnits,
       playedFrames: m.played,
       playingPtsSamples: m.playingPts ?? 0,
+      kbpsIn: this.kbpsIn,
+      isUnreliableUdp: this.activeTransport?.isUnreliableUdp ?? false,
+      dvr: this.getDvrTelemetry(),
+      ...(this.abrState ? { abr: this.abrState } : {}),
+      ...(vStats && vStats.decodedFrames > 0 ? { video: vStats } : {}),
+    });
+  }
+
+  private emitSnapshotTelemetry(): void {
+    if (this.state === 'idle' || this.state === 'stopped' || this.state === 'failed') return;
+    const vStats = this.videoPlayer?.getStats();
+    if (vStats && vStats.decodedFrames > 0 && this.state !== 'playing') {
+      this.setState('playing');
+    }
+    this.listeners.telemetry?.({
+      state: this.state,
+      transport: this.activeTransport?.kind ?? null,
+      edgeNode: this.activeEdge?.node ?? '—',
+      edgeRegion: this.activeEdge?.region ?? '—',
+      edgeSite: this.activeEdge?.site ?? '—',
+      codec: this.currentCodec,
+      sampleRate: this.currentSampleRate,
+      channels: this.currentChannels,
+      frameUs: this.currentFrameUs,
+      bitrateKbps: this.currentBitrateKbps,
+      latencyMs: null,
+      bufferMs: 0,
+      targetMs: this.targetMs,
+      bufferProfile: this.bufferProfile,
+      jitterMs: Math.round(this.jitterMs * 10) / 10,
+      underruns: this.lastUnderruns,
+      raptorqRepairs: this.raptorqRepairs,
+      lostUnits: this.lostUnits,
+      playedFrames: 0,
+      playingPtsSamples: 0,
       kbpsIn: this.kbpsIn,
       isUnreliableUdp: this.activeTransport?.isUnreliableUdp ?? false,
       dvr: this.getDvrTelemetry(),

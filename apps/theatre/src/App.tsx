@@ -71,10 +71,10 @@ const TRANSPORTS: { id: TransportPreference; label: string }[] = [
   { id: 'll-hls', label: 'LL-HLS' },
 ];
 
-const BUFFER_PROFILES: { id: BufferProfile; label: string; tip: string }[] = [
-  { id: 'ultra-low', label: 'Ultra-Low', tip: 'Lowest latency (±1.2% catch-up glide for live monitoring)' },
-  { id: 'adaptive', label: 'Adaptive', tip: 'Adaptive Stable: pitch-locked (±0.15% inaudible), auto-adapts to jitter' },
-  { id: 'stable', label: 'Stable', tip: 'Zero-warp bit-exact 1.000x clock with generous jitter cushion' },
+const BUFFER_PROFILES: { id: BufferProfile; label: string; shortLabel: string; tip: string }[] = [
+  { id: 'ultra-low', label: 'Ultra-Low', shortLabel: 'Ultra', tip: 'Lowest latency (±1.2% catch-up glide for live monitoring)' },
+  { id: 'adaptive', label: 'Adaptive', shortLabel: 'Adapt', tip: 'Edge-seeking adaptive buffer: fights for lowest live latency, self-heals on jitter' },
+  { id: 'stable', label: 'Stable', shortLabel: 'Stable', tip: 'Zero-warp bit-exact 1.000x clock with generous jitter cushion' },
 ];
 
 const DEFAULT_GLOBAL_EDGES: MeshEdgeInfo[] = [
@@ -237,6 +237,13 @@ export function App() {
   const [nativeHls, setNativeHls] = useState<boolean>(initialParams.get('player') === 'native' || initialHls === 'native');
   const [nativeHlsUrl, setNativeHlsUrl] = useState<string>('');
   const [nativeEngineKind, setNativeEngineKind] = useState<'safari' | 'hlsjs' | null>(null);
+  const [nativeLevels, setNativeLevels] = useState<{ index: number; width?: number; height?: number; bandwidth: number; label: string }[]>([]);
+  const [nativeLevelMode, setNativeLevelMode] = useState<'auto' | 'manual'>('manual');
+  const [nativeActiveLevel, setNativeActiveLevel] = useState<number>(0);
+  const [nativeSelectedLevel, setNativeSelectedLevel] = useState<number | null>(null);
+  const [nativeReloadSeq, setNativeReloadSeq] = useState<number>(0);
+  const nativeHlsRef = useRef(nativeHls);
+  nativeHlsRef.current = nativeHls;
   const [transport, setTransport] = useState<TransportPreference>('auto');
   const initialBuf = initialParams.get('buffer');
   const [bufferProfile, setBufferProfile] = useState<BufferProfile>(
@@ -258,8 +265,19 @@ export function App() {
   const [selectedEdges, setSelectedEdges] = useState<string[]>(initialPinned);
   const [volume, setVolume] = useState(0.9);
   const [muted, setMuted] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const autoStartedRef = useRef(false);
   const [scrubPreviewBehind, setScrubPreviewBehind] = useState<number | null>(null);
-  const [mastheadOpen, setMastheadOpen] = useState(false);
+  const isCompactMobileInit = typeof window !== 'undefined' && window.matchMedia('(max-width: 900px)').matches;
+  const [autoHideChrome, setAutoHideChrome] = useState<boolean>(isCompactMobileInit);
+  const [chromeHover, setChromeHover] = useState(false);
+  const [mastheadOpen, setMastheadOpen] = useState(true);
+  const [portraitFullscreen, setPortraitFullscreen] = useState(false);
+  const [reportState, setReportState] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle');
+  const [reportToast, setReportToast] = useState<{ id: string; summary: string; location: string } | null>(null);
+  const [reportReporter, setReportReporter] = useState('');
+  const [reportNote, setReportNote] = useState('');
+  const [reportNoteSaved, setReportNoteSaved] = useState(false);
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [error, setError] = useState('');
   const scrubDraggingRef = useRef(false);
@@ -274,6 +292,7 @@ export function App() {
     (window as unknown as { __waveyEngine?: WaveyPlayerEngine }).__waveyEngine = engine;
     const unsub = engine.on({
       state: (s) => {
+        if (nativeHlsRef.current) return;
         setState(s);
         if (s === 'idle' || s === 'stopped' || s === 'failed') {
           latencyWindowRef.current = [];
@@ -284,6 +303,7 @@ export function App() {
         }
       },
       telemetry: (t) => {
+        if (nativeHlsRef.current) return;
         const now = Date.now();
         const nextHasVideo = Boolean(t.video?.decodedFrames);
         const videoFlipped = nextHasVideo !== hasVideoRef.current;
@@ -329,7 +349,14 @@ export function App() {
           setMeter(m);
         }
       },
-      error: (e) => setError(e.message),
+      error: (e) => {
+        if (nativeHlsRef.current) return;
+        setError(e.message);
+      },
+      audioBlocked: (blocked) => {
+        if (nativeHlsRef.current) return;
+        setAudioBlocked(blocked);
+      },
     });
     drawIdleScope(audioCanvasRef.current);
     return () => {
@@ -359,6 +386,58 @@ export function App() {
     const tid = window.setTimeout(prewarm, 200);
     return () => window.clearTimeout(tid);
   }, [programmeInfo?.category, programmeInfo?.codec, hlsMode, refCodec]);
+
+  // Auto-start playback immediately when navigating directly to a stream (e.g. from Disco or Ops Observer)
+  // so the viewer doesn't have to click Play a second time. Pass ?autoplay=0 to opt out.
+  useEffect(() => {
+    if (autoStartedRef.current) return;
+    if (initialParams.get('autoplay') === '0') return;
+    const hasStreamTarget = Boolean(programmeId.trim() || boot?.programme);
+    if (!hasStreamTarget) return;
+    if (meshEdges.length === 0) return;
+    autoStartedRef.current = true;
+    void handleConnectLive();
+  }, [meshEdges.length, programmeId]);
+
+  // Unlock Web Audio / Native video on the first genuine user gesture (touchend/click/keydown — iOS Safari
+  // ignores pointerdown for AudioContext.resume(), so keep listening until resumeAudio actually succeeds!).
+  useEffect(() => {
+    if (!audioBlocked) return;
+    let active = true;
+    const unlock = () => {
+      void engineRef.current?.resumeAudio().then((ok) => {
+        if (active && ok) setAudioBlocked(false);
+      });
+      const video = nativeVideoRef.current;
+      if (video && nativeHls) {
+        video.muted = muted;
+        video.volume = muted ? 0 : volume;
+        void video.play().then(() => {
+          if (active) setAudioBlocked(false);
+        }).catch(() => undefined);
+      }
+    };
+    window.addEventListener('touchend', unlock, { capture: true });
+    window.addEventListener('click', unlock, { capture: true });
+    window.addEventListener('keydown', unlock, { capture: true });
+    return () => {
+      active = false;
+      window.removeEventListener('touchend', unlock, true);
+      window.removeEventListener('click', unlock, true);
+      window.removeEventListener('keydown', unlock, true);
+    };
+  }, [audioBlocked, nativeHls, muted, volume]);
+
+  // On mobile auto-hide, keep the Bitneedle pill chrome visible for 4.5s after touch/start, then fade cleanly.
+  useEffect(() => {
+    const playingNow = state === 'playing' || state === 'buffering' || state === 'connecting';
+    if (view !== 'stage' || !playingNow || !autoHideChrome || !mastheadOpen) return;
+    if (mastheadTimerRef.current !== null) window.clearTimeout(mastheadTimerRef.current);
+    mastheadTimerRef.current = window.setTimeout(() => {
+      setMastheadOpen(false);
+      mastheadTimerRef.current = null;
+    }, 4500);
+  }, [view, state, autoHideChrome, mastheadOpen]);
 
   useEffect(() => {
     if (view === 'stage' && !meter) {
@@ -460,6 +539,15 @@ export function App() {
     return (activeEdges.length > 0 ? meshEdges.find((e) => e.id === activeEdges[0]) : undefined) ?? nearestEdge;
   }
 
+  function buildVideoMasterUrl(targetStream: string, edgeOrigin: string, tQuery: string): string {
+    // Route 4K Quadra programmes (3002 / 3004) through edge-router's 6-rung multivariant master.m3u8
+    // pinned to the exact chosen edge origin so media still streams 100% directly from the nearest edge.
+    if (targetStream === '3002' || targetStream === '3004') {
+      return `${edgeRouterUrl}/live/${encodeURIComponent(targetStream)}/master.m3u8?edge=${encodeURIComponent(edgeOrigin)}`;
+    }
+    return `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/master.m3u8${tQuery}`;
+  }
+
   function buildNativeHlsUrl(overrideEdges?: string[]): string {
     const targetEdge = resolveTargetEdge(overrideEdges);
     const edgeOrigin = targetEdge?.origin ?? edgeRouterUrl;
@@ -470,7 +558,7 @@ export function App() {
         : cleanId
       : '3002';
     const tQuery = ticket.trim() ? `?t=${encodeURIComponent(ticket.trim())}` : '';
-    return `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/master.m3u8${tQuery}`;
+    return buildVideoMasterUrl(targetStream, edgeOrigin, tQuery);
   }
 
   function teardownNativeVideo() {
@@ -493,20 +581,25 @@ export function App() {
       }
     }
     setNativeEngineKind(null);
+    setNativeLevels([]);
   }
 
   function switchToNativeHls(overrideEdges?: string[]) {
     setError('');
     const url = buildNativeHlsUrl(overrideEdges);
+    nativeHlsRef.current = true;
     setNativeHlsUrl(url);
     setNativeHls(true);
+    setAudioBlocked(false);
     void engineRef.current?.stop();
     setState('playing');
+    setNativeReloadSeq((n) => n + 1);
   }
 
   function switchToWebCodecs(overrideHlsMode?: HlsDeliveryMode, autoStart = false) {
     setError('');
     if (overrideHlsMode) setHlsMode(overrideHlsMode);
+    nativeHlsRef.current = false;
     setNativeHls(false);
     teardownNativeVideo();
     if (isActive || autoStart) {
@@ -522,17 +615,24 @@ export function App() {
     }
 
     let cancelled = false;
+    let recoveryTimer: number | null = null;
+    let mediaRecoverCount = 0;
+    let safariRetryCount = 0;
     teardownNativeVideo();
     video.muted = muted;
-    video.volume = volume;
+    video.volume = muted ? 0 : volume;
 
-    if (video.canPlayType('application/vnd.apple.mpegurl') !== '') {
-      setNativeEngineKind('safari');
-      // Direct source media playlist (4K) so Safari AVFoundation defaults to 4K instead of Auto ABR
-      video.src = nativeHlsUrl.replace(/\/master\.m3u8(\?|$)/, '/stream.m3u8$1');
-      video.load();
-      void video.play().catch(() => undefined);
-    } else {
+    const tryPlay = () => {
+      if (cancelled) return;
+      void video.play().catch(() => {
+        if (cancelled) return;
+        video.muted = true;
+        setAudioBlocked(true);
+        void video.play().catch(() => undefined);
+      });
+    };
+
+    const startHlsJs = () => {
       // Dynamically code-split hls.js (~624 KB) so it is NEVER downloaded unless Native MSE fallback is opened.
       void import('hls.js')
         .then(({ default: Hls }) => {
@@ -544,10 +644,14 @@ export function App() {
           setNativeEngineKind('hlsjs');
           const hls = new Hls({
             lowLatencyMode: true,
-            liveSyncDurationCount: 2,
-            liveMaxLatencyDurationCount: 6,
-            maxLiveSyncPlaybackRate: 1.2,
-            backBufferLength: 30,
+            liveSyncDuration: bufferProfile === 'ultra-low' ? 0.25 : bufferProfile === 'stable' ? 1.2 : 0.35,
+            liveMaxLatencyDuration: bufferProfile === 'ultra-low' ? 0.75 : bufferProfile === 'stable' ? 3.0 : 1.0,
+            maxLiveSyncPlaybackRate: bufferProfile === 'ultra-low' ? 1.4 : bufferProfile === 'stable' ? 1.05 : 1.3,
+            liveDurationInfinity: true,
+            backBufferLength: 20,
+            manifestLoadingMaxRetry: 6,
+            levelLoadingMaxRetry: 6,
+            fragLoadingMaxRetry: 6,
             enableWorker: true,
           });
           hlsInstanceRef.current = hls;
@@ -555,8 +659,21 @@ export function App() {
           hls.attachMedia(video);
           hls.on(Hls.Events.MANIFEST_PARSED, (_ev, data) => {
             if (cancelled) return;
-            // Default to locked highest resolution (4K) instead of Auto ABR
+            setError('');
             if (data.levels && data.levels.length > 0) {
+              const parsed = data.levels.map((lvl, idx) => {
+                const h = lvl.height ?? 0;
+                const label = h >= 2160 ? '4K' : h > 0 ? `${h}p` : `${Math.round((lvl.bitrate ?? 0) / 1000)}k`;
+                return {
+                  index: idx,
+                  ...(lvl.width ? { width: lvl.width } : {}),
+                  ...(lvl.height ? { height: lvl.height } : {}),
+                  bandwidth: lvl.bitrate ?? 0,
+                  label,
+                };
+              });
+              setNativeLevels(parsed);
+              // Default to locked highest resolution (4K)
               let bestIdx = 0;
               let bestH = -1;
               let bestBr = -1;
@@ -570,21 +687,45 @@ export function App() {
                   bestIdx = i;
                 }
               }
-              hls.loadLevel = bestIdx;
-              hls.currentLevel = bestIdx;
-              hls.nextLevel = bestIdx;
+              if (isCompactMobileInit) {
+                // On mobile/cellular, let ABR adapt cleanly across all 6 Quadra rungs instead of locking 4K!
+                hls.currentLevel = -1;
+                setNativeLevelMode('auto');
+                setNativeSelectedLevel(null);
+                setNativeActiveLevel(bestIdx);
+              } else {
+                // Desktop: lock highest resolution (4K) by default
+                hls.loadLevel = bestIdx;
+                hls.currentLevel = bestIdx;
+                hls.nextLevel = bestIdx;
+                setNativeLevelMode('manual');
+                setNativeSelectedLevel(bestIdx);
+                setNativeActiveLevel(bestIdx);
+              }
             }
-            void video.play().catch(() => undefined);
+            tryPlay();
+          });
+          hls.on(Hls.Events.LEVEL_SWITCHED, (_ev, data) => {
+            if (cancelled) return;
+            setNativeActiveLevel(data.level);
           });
           hls.on(Hls.Events.ERROR, (_ev, data) => {
             if (cancelled || !data.fatal) return;
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
               hls.startLoad();
-            } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-              hls.recoverMediaError();
-            } else {
-              setError(`HLS error: ${data.details}`);
+              return;
             }
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoverCount < 3) {
+              mediaRecoverCount += 1;
+              hls.recoverMediaError();
+              tryPlay();
+              return;
+            }
+            // Full clean reload on persistent fatal error so the feed self-recovers
+            setError('Recovering Native HLS stream...');
+            recoveryTimer = window.setTimeout(() => {
+              if (!cancelled) setNativeReloadSeq((n) => n + 1);
+            }, 1200);
           });
         })
         .catch((err: unknown) => {
@@ -592,13 +733,56 @@ export function App() {
             setError(`Failed to load hls.js: ${err instanceof Error ? err.message : String(err)}`);
           }
         });
+    };
+
+    const onSafariError = () => {
+      if (cancelled) return;
+      safariRetryCount += 1;
+      if (safariRetryCount <= 3) {
+        recoveryTimer = window.setTimeout(() => {
+          if (cancelled) return;
+          video.src = nativeHlsUrl;
+          video.load();
+          tryPlay();
+        }, 1000 * safariRetryCount);
+      } else {
+        video.removeEventListener('error', onSafariError);
+        video.removeEventListener('stalled', onSafariStalled);
+        startHlsJs();
+      }
+    };
+
+    const onSafariStalled = () => {
+      if (cancelled) return;
+      if (video.seekable && video.seekable.length > 0) {
+        const end = video.seekable.end(video.seekable.length - 1);
+        if (Number.isFinite(end) && end - video.currentTime > 3) {
+          video.currentTime = Math.max(0, end - 0.8);
+        }
+      }
+      tryPlay();
+    };
+
+    if (video.canPlayType('application/vnd.apple.mpegurl') !== '') {
+      setNativeEngineKind('safari');
+      // Load full 6-rung multivariant master.m3u8 so Safari AVFoundation gets native Quadra ABR & resilience
+      video.addEventListener('error', onSafariError);
+      video.addEventListener('stalled', onSafariStalled);
+      video.src = nativeHlsUrl;
+      video.load();
+      tryPlay();
+    } else {
+      startHlsJs();
     }
 
     return () => {
       cancelled = true;
+      if (recoveryTimer !== null) window.clearTimeout(recoveryTimer);
+      video.removeEventListener('error', onSafariError);
+      video.removeEventListener('stalled', onSafariStalled);
       teardownNativeVideo();
     };
-  }, [nativeHls, isVideoProgramme, nativeHlsUrl, isActive]);
+  }, [nativeHls, isVideoProgramme, nativeHlsUrl, isActive, nativeReloadSeq]);
 
   useEffect(() => {
     const video = nativeVideoRef.current;
@@ -721,7 +905,7 @@ export function App() {
 
     try {
       const hlsPlaylistUrl = isVideoStream
-        ? `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/master.m3u8${tQuery}`
+        ? buildVideoMasterUrl(targetStream, edgeOrigin, tQuery)
         : `${edgeOrigin}/live/${encodeURIComponent(targetStream)}/stream.m3u8${tQuery}`;
       setNativeHlsUrl(hlsPlaylistUrl);
       if (useNativeHls && isVideoStream) {
@@ -779,9 +963,10 @@ export function App() {
             canvas: videoCanvasRef.current,
           },
         );
-      } else if (activeTransport === 'll-hls' || (isVideoStream && activeTransport === 'auto')) {
+      } else if (activeTransport === 'll-hls' || activeTransport === 'auto') {
         const videoInitialParts = Math.max(4, Math.min(8, Math.ceil(((targetEdge?.rttMs ?? 45) * 1.4) / 33)));
         const llHlsMode = activeHlsMode === 'webrtc-raptorq' || activeHlsMode === 'webtransport' ? 'parts' : activeHlsMode;
+        const mobileAbr = typeof window !== 'undefined' && window.matchMedia('(max-width: 900px)').matches;
         await engineRef.current.connectDirectLlHls(
           hlsPlaylistUrl,
           {
@@ -791,7 +976,15 @@ export function App() {
             frameUs,
             mode: isVideoStream ? llHlsMode : 'tail',
             tailParts: isVideoStream ? videoInitialParts : frameUs <= 2_500 ? 45 : Math.max(2, Math.round(50_000 / frameUs)),
-            ...(isVideoStream ? { abr: { defaultManual: 'highest' as const } } : {}),
+            ...(isVideoStream
+              ? {
+                  abr: mobileAbr
+                    // Mobile: open straight on crisp zero-B-frame 1080p (4.4ms decode) and cap Auto ABR at 1080p
+                    // so phones never get hit by 209ms B-frame 4K decode shocks; manual 4K still works in Versions!
+                    ? { initialBps: 8_500_000, maxAutoHeight: 1080 }
+                    : { defaultManual: 'highest' as const },
+                }
+              : {}),
             ...(opusWasm ? { opusWasm } : {}),
             ...(flacWasm ? { flacWasm } : {}),
             ...edgeMeta,
@@ -878,6 +1071,12 @@ export function App() {
   function handleSelectBufferProfile(next: BufferProfile) {
     setBufferProfile(next);
     engineRef.current?.setBufferProfile(next);
+    const hls = hlsInstanceRef.current;
+    if (hls) {
+      hls.config.liveSyncDuration = next === 'ultra-low' ? 0.25 : next === 'stable' ? 1.2 : 0.35;
+      hls.config.liveMaxLatencyDuration = next === 'ultra-low' ? 0.75 : next === 'stable' ? 3.0 : 1.0;
+      hls.config.maxLiveSyncPlaybackRate = next === 'ultra-low' ? 1.4 : next === 'stable' ? 1.05 : 1.3;
+    }
   }
 
   function handleSelectTransport(next: TransportPreference) {
@@ -932,13 +1131,144 @@ export function App() {
     }
   }
 
+  async function handleSendMetricsReport() {
+    if (reportState === 'sending') return;
+    setReportState('sending');
+    setReportNoteSaved(false);
+    try {
+      const videoEl = nativeVideoRef.current;
+      const isNat = nativeHls && isVideoProgramme;
+      const vq = videoEl && typeof videoEl.getVideoPlaybackQuality === 'function' ? videoEl.getVideoPlaybackQuality() : null;
+      const seekEnd = videoEl?.seekable?.length ? videoEl.seekable.end(videoEl.seekable.length - 1) : null;
+      const nativeLagMs = isNat && videoEl && seekEnd !== null && Number.isFinite(seekEnd)
+        ? Math.max(0, Math.round((seekEnd - videoEl.currentTime) * 1000))
+        : null;
+      const resStr = isNat && videoEl && videoEl.videoWidth > 0
+        ? `${videoEl.videoWidth}x${videoEl.videoHeight}`
+        : telemetry?.video && telemetry.video.width > 0
+          ? `${telemetry.video.width}x${telemetry.video.height}`
+          : isVideoProgramme
+            ? 'video'
+            : displayCodecLabel;
+      const latVal = isNat ? nativeLagMs : (latency4s?.avg ?? telemetry?.latencyMs ?? null);
+      const payload = {
+        stream_id: programmeInfo?.meshStreamId ?? programmeId ?? 'ref',
+        stream_name: displayTitle || programmeId || 'reference',
+        programme_id: programmeId || null,
+        edge_node: telemetry?.edgeNode && telemetry.edgeNode !== '—' ? telemetry.edgeNode : (activeEdgeDisplay?.id ?? null),
+        edge_region: telemetry?.edgeRegion && telemetry.edgeRegion !== '—' ? telemetry.edgeRegion : (activeEdgeDisplay?.region ?? null),
+        edge_rtt_ms: activeEdgeDisplay?.rttMs ?? null,
+        transport: isNat ? `native-${nativeEngineKind ?? 'hls'}` : (telemetry?.transport ?? 'll-hls'),
+        buffer_profile: bufferProfile,
+        resolution: resStr,
+        latency_ms: latVal,
+        latency_4s: latency4s,
+        jitter_ms: telemetry?.jitterMs ?? null,
+        buffer_ms: telemetry?.bufferMs ?? null,
+        fps: isNat ? null : (telemetry?.video?.fps ?? null),
+        av_drift_ms: isNat ? null : (telemetry?.video?.avDriftMs ?? null),
+        decode_latency_ms: isNat ? null : (telemetry?.video?.decodeLatencyMs ?? null),
+        dropped_frames: isNat ? (vq?.droppedVideoFrames ?? 0) : (telemetry?.video?.droppedFrames ?? 0),
+        decoded_frames: isNat ? (vq?.totalVideoFrames ?? 0) : (telemetry?.video?.decodedFrames ?? 0),
+        underruns: telemetry?.underruns ?? 0,
+        kbps_in: telemetry?.kbpsIn ?? null,
+        codec: displayCodecLabel,
+        page_url: typeof window !== 'undefined' ? window.location.href.split('?')[0] : null,
+      };
+      const res = await fetch(`${apiUrl}/v1/telemetry/report`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as { ok?: boolean; id?: string; cf_pop?: string; cf_city?: string; cf_country?: string };
+      if (!res.ok || !data.id) throw new Error('report_failed');
+      const loc = [data.cf_city, data.cf_country, data.cf_pop].filter(Boolean).join(' · ');
+      const summary = `${payload.stream_name} · ${payload.edge_region ?? '?'} · ${payload.transport} · ${resStr}${latVal !== null ? ` · ${latVal} ms` : ''}${payload.fps ? ` · ${payload.fps} fps` : ''}`;
+      try {
+        await navigator.clipboard?.writeText(`Wavey metrics (${data.id}): ${summary}${loc ? ` [${loc}]` : ''}`);
+      } catch {
+        // clipboard optional
+      }
+      setReportToast({ id: data.id, summary, location: loc });
+      setReportState('sent');
+    } catch {
+      setReportState('error');
+      window.setTimeout(() => setReportState('idle'), 3000);
+    }
+  }
+
+  async function handleSaveReportNote(ev: React.FormEvent) {
+    ev.preventDefault();
+    if (!reportToast) return;
+    try {
+      await fetch(`${apiUrl}/v1/telemetry/report`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: reportToast.id,
+          reporter: reportReporter.trim() || undefined,
+          note: reportNote.trim() || undefined,
+        }),
+      });
+      setReportNoteSaved(true);
+      window.setTimeout(() => {
+        setReportToast(null);
+        setReportState('idle');
+        setReportNote('');
+      }, 1400);
+    } catch {
+      // ignore
+    }
+  }
+
+  // Auto-exit CSS portrait-rotated fullscreen if the user physically rotates their phone into landscape.
+  useEffect(() => {
+    if (!portraitFullscreen) return;
+    const onResize = () => {
+      if (window.innerWidth > window.innerHeight) {
+        setPortraitFullscreen(false);
+      }
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
+  }, [portraitFullscreen]);
+
   function handleToggleFullscreen() {
     const el = screenRef.current;
     if (!el) return;
+    const aspect = typeof window !== 'undefined' ? window.innerHeight / Math.max(1, window.innerWidth) : 0;
+    const isTallPortrait = aspect >= 1.3;
+    if (portraitFullscreen || (isTallPortrait && !document.fullscreenElement)) {
+      const entering = !portraitFullscreen;
+      setPortraitFullscreen(entering);
+      if (entering) {
+        setAutoHideChrome(true);
+        setMastheadOpen(false);
+        setChromeHover(false);
+      } else {
+        setMastheadOpen(true);
+      }
+      return;
+    }
     if (document.fullscreenElement) {
       void document.exitFullscreen().catch(() => undefined);
+      setMastheadOpen(true);
     } else {
-      void el.requestFullscreen?.().catch(() => undefined);
+      setAutoHideChrome(true);
+      setMastheadOpen(false);
+      setChromeHover(false);
+      const nativeVid = nativeVideoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+      if (typeof el.requestFullscreen === 'function') {
+        void el.requestFullscreen().catch(() => {
+          if (nativeHls && nativeVid?.webkitEnterFullscreen) nativeVid.webkitEnterFullscreen();
+        });
+      } else if (nativeHls && nativeVid?.webkitEnterFullscreen) {
+        nativeVid.webkitEnterFullscreen();
+      }
     }
   }
 
@@ -987,6 +1317,25 @@ export function App() {
   function handleSelectQuality(raw: string) {
     setVersionsOpen(false);
     setError('');
+    if (nativeHls && isVideoProgramme) {
+      const hls = hlsInstanceRef.current;
+      if (!hls) return;
+      if (raw === 'auto') {
+        hls.currentLevel = -1;
+        hls.nextLevel = -1;
+        setNativeLevelMode('auto');
+        setNativeSelectedLevel(null);
+      } else {
+        const idx = Number.parseInt(raw, 10);
+        if (Number.isFinite(idx)) {
+          hls.currentLevel = idx;
+          hls.nextLevel = idx;
+          setNativeLevelMode('manual');
+          setNativeSelectedLevel(idx);
+        }
+      }
+      return;
+    }
     if (raw === 'auto') {
       void engineRef.current?.setAbrVariant(null);
     } else {
@@ -995,15 +1344,35 @@ export function App() {
     }
   }
 
-  const abrVariantsDesc = telemetry?.abr?.variants
-    ? [...telemetry.abr.variants].sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || b.bandwidth - a.bandwidth)
-    : [];
-  const activeAbrVariant = telemetry?.abr?.variants[telemetry.abr.activeIndex];
+  const activeVariantList = nativeHls && isVideoProgramme ? nativeLevels : (telemetry?.abr?.variants ?? []);
+  const abrVariantsDesc = [...activeVariantList].sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || b.bandwidth - a.bandwidth);
+  const effectiveAbrMode = nativeHls && isVideoProgramme ? nativeLevelMode : (telemetry?.abr?.mode ?? 'auto');
+  const effectiveAbrActiveIdx = nativeHls && isVideoProgramme ? nativeActiveLevel : (telemetry?.abr?.activeIndex ?? 0);
+  const effectiveAbrSelectedIdx = nativeHls && isVideoProgramme ? nativeSelectedLevel : (telemetry?.abr?.selectedIndex ?? null);
+  const activeAbrVariant = activeVariantList[effectiveAbrActiveIdx];
   const dvrAvailPct = dvrMax > 0 ? Math.min(100, Math.max(0, (dvrAvailable / dvrMax) * 100)) : 0;
   const dvrPosPct = dvrMax > 0 ? Math.min(100, Math.max(0, ((dvrMax - dvrBehind) / dvrMax) * 100)) : 100;
   const dvrCacheStartPct = Math.max(0, 100 - dvrAvailPct);
   const scrubTrackBg = `linear-gradient(to right, rgba(255,255,255,0.08) 0%, rgba(255,255,255,0.08) ${dvrCacheStartPct}%, rgba(255,255,255,0.28) ${dvrCacheStartPct}%, rgba(255,255,255,0.28) ${dvrPosPct}%, rgba(255,37,130,0.72) ${dvrPosPct}%, rgba(255,37,130,0.72) 100%)`;
-  const showMasthead = view === 'signal' || !isActive || mastheadOpen;
+  const barsVisible =
+    view === 'signal' || !isActive || !autoHideChrome || chromeHover || mastheadOpen || versionsOpen || Boolean(reportToast);
+  const showMasthead = barsVisible;
+  const compactFormatLabel = (() => {
+    if (nativeHls && isVideoProgramme) {
+      const res = activeAbrVariant?.label ?? (telemetry?.video?.height ? (telemetry.video.height >= 2160 ? '4K' : `${telemetry.video.height}p`) : '4K');
+      return `${res} · ${nativeEngineKind === 'safari' ? 'Safari HLS' : 'HLS'} · AAC · 48k`;
+    }
+    if (telemetry?.video) {
+      const res = telemetry.video.height >= 2160 ? '4K' : telemetry.video.height > 0 ? `${telemetry.video.height}p` : activeAbrVariant?.label ?? 'Video';
+      const fpsTag = telemetry.video.fps > 0 ? ` · ${telemetry.video.fps}fps` : '';
+      return `${res} · H.264${fpsTag} · ${formatCodecTag(telemetry.codec)} · ${telemetry.sampleRate / 1000}k`;
+    }
+    if (isVideoProgramme) {
+      const res = activeAbrVariant?.label ?? '4K';
+      return `${res} · H.264 · AAC · 48k`;
+    }
+    return `${displayCodecLabel} · ${(telemetry?.sampleRate ?? 48_000) / 1000}k`;
+  })();
   const latencyLabel = isTimeshifted
     ? `-${Math.round(dvrBehind)}s`
     : latency4s
@@ -1037,122 +1406,156 @@ export function App() {
       <header
         className={`theatre-header ${view === 'stage' ? 'floating' : 'docked'} ${showMasthead ? 'visible' : 'hidden'}`}
         onMouseEnter={() => {
-          if (view === 'stage' && isActive) revealMasthead(true);
+          if (view === 'stage' && autoHideChrome) {
+            setChromeHover(true);
+            revealMasthead(true);
+          }
         }}
         onMouseLeave={() => {
-          if (view === 'stage' && isActive) scheduleHideMasthead();
+          if (view === 'stage' && autoHideChrome) {
+            setChromeHover(false);
+            scheduleHideMasthead();
+          }
+        }}
+        onTouchStart={() => {
+          if (view === 'stage' && autoHideChrome) {
+            revealMasthead(false);
+          }
         }}
       >
-        <div className="theatre-brand">
-          <a className="wavey-wordmark" href="/disco">WAVEY</a>
-          {displayTitle && (
-            <div className="programme-crumb">
-              <span className="sep">/</span>
-              <span className="title">{displayTitle}</span>
-            </div>
-          )}
+        <div className="theatre-top-row">
+          <div className="theatre-brand">
+            <a className="wavey-wordmark" href="/disco">WAVEY</a>
+            {displayTitle && (
+              <div className="programme-crumb">
+                <span className="sep">/</span>
+                <span className="title">{displayTitle}</span>
+              </div>
+            )}
+          </div>
+
+          <div className="header-nav-pills">
+            <button
+              type="button"
+              className={`icon-pill ${autoHideChrome ? 'active' : ''}`}
+              onClick={() => {
+                setAutoHideChrome((h) => {
+                  const next = !h;
+                  setMastheadOpen(!next);
+                  setChromeHover(false);
+                  return next;
+                });
+              }}
+              aria-pressed={autoHideChrome}
+              aria-label={autoHideChrome ? 'Keep bars visible' : 'Auto-hide bars unless touching/hovering'}
+              title={autoHideChrome ? 'Auto-hide on (tap to pin controls visible)' : 'Auto-hide controls unless touching/hovering'}
+            >
+              <ChromeHideIcon hidden={autoHideChrome} />
+            </button>
+            <button
+              type="button"
+              className={`icon-pill send-metrics-pill ${reportState === 'sent' ? 'active' : ''}`}
+              onClick={() => void handleSendMetricsReport()}
+              disabled={reportState === 'sending'}
+              title="Send a snapshot of your live playback metrics (edge, latency, resolution, FPS, drops) back to Wavey"
+            >
+              <span className="label-desktop">
+                {reportState === 'sending' ? 'Sending...' : reportState === 'sent' ? 'Sent ✓' : reportState === 'error' ? 'Retry' : 'Send metrics'}
+              </span>
+              <span className="label-mobile">
+                {reportState === 'sending' ? '...' : reportState === 'sent' ? 'Sent ✓' : reportState === 'error' ? 'Retry' : 'Metrics'}
+              </span>
+            </button>
+            <a className="icon-pill" href="/disco">
+              Disco
+            </a>
+            <button
+              className={`icon-pill ${view === 'signal' ? 'active' : ''}`}
+              onClick={() => setView((v) => (v === 'stage' ? 'signal' : 'stage'))}
+              aria-pressed={view === 'signal'}
+            >
+              {view === 'stage' ? 'Signal' : 'Stage'}
+            </button>
+          </div>
         </div>
 
         <div className="header-actions">
-          <span className="format-whisper num">
-            {nativeHls && isVideoProgramme
-              ? `${nativeEngineKind === 'safari' ? 'NATIVE HLS (Safari)' : 'NATIVE HLS (hls.js)'} · ${displayCodecLabel} · 48 kHz`
-              : telemetry
-                ? `${activeTransportTag} · ${displayCodecLabel} · ${telemetry.sampleRate / 1000} kHz`
-                : `${isVideoProgramme && transport === 'auto' ? 'LL-HLS' : activeTransportTag} · ${displayCodecLabel} · 48 kHz`}
-          </span>
-          {isVideoProgramme && (
-            <div className="buffer-switch" role="group" aria-label="Video delivery transport">
-              <button
-                type="button"
-                className={!nativeHls && hlsMode === 'parts' ? 'active' : ''}
-                aria-pressed={!nativeHls && hlsMode === 'parts'}
-                onClick={() => {
-                  if (nativeHls || hlsMode !== 'parts') switchToWebCodecs('parts', isActive || nativeHls);
-                }}
-                title="Default: 8-wide pipelined blocking GET part<seq>.mp4 (0 playlist reloads, 0.5 RTT, independent H3 streams)"
-              >
-                Blocking Parts
-              </button>
-              <button
-                type="button"
-                className={!nativeHls && (hlsMode === 'webtransport' || hlsMode === 'webrtc-raptorq') ? 'active' : ''}
-                aria-pressed={!nativeHls && (hlsMode === 'webtransport' || hlsMode === 'webrtc-raptorq')}
-                onClick={() => {
-                  if (nativeHls || hlsMode !== 'webtransport') switchToWebCodecs('webtransport', isActive || nativeHls);
-                }}
-                title="HTTP/3 WebTransport QUIC Unreliable Datagrams + RaptorQ FEC (auto-falls back to WebRTC DataChannel)"
-              >
-                WebTransport
-              </button>
-              <button
-                type="button"
-                className={!nativeHls && hlsMode === 'tail-stream' ? 'active' : ''}
-                aria-pressed={!nativeHls && hlsMode === 'tail-stream'}
-                onClick={() => {
-                  if (nativeHls || hlsMode !== 'tail-stream') switchToWebCodecs('tail-stream', isActive || nativeHls);
-                }}
-                title="Single persistent HTTP/2+3 /live/tail-bundle-stream?parts=1 push"
-              >
-                Push
-              </button>
-              <button
-                type="button"
-                className={nativeHls ? 'active' : ''}
-                aria-pressed={nativeHls}
-                onClick={() => {
-                  if (!nativeHls) switchToNativeHls();
-                }}
-                title="Browser native <video> HLS playback (AVFoundation on Safari, hls.js MSE on Chrome/Firefox)"
-              >
-                Native
-              </button>
-            </div>
-          )}
-          <div className="buffer-switch" role="group" aria-label="Buffering recipe">
-            {BUFFER_PROFILES.map((bp) => (
-              <button
-                key={bp.id}
-                className={bufferProfile === bp.id ? 'active' : ''}
-                onClick={() => handleSelectBufferProfile(bp.id)}
-                title={bp.tip}
-              >
-                {bp.label}
-              </button>
-            ))}
-          </div>
-          {!isCustomProgramme && (
-            <div className="codec-switch" role="group" aria-label="Live mesh stream codec">
-              <button
-                className={refCodec === 'opus-custom' ? 'active' : ''}
-                onClick={() => handleSelectRefCodec('opus-custom')}
-              >
-                Opus 1ms
-              </button>
-              <button
-                className={refCodec === 'flac' ? 'active' : ''}
-                onClick={() => handleSelectRefCodec('flac')}
-              >
-                FLAC
-              </button>
-            </div>
-          )}
-          {activeEdgeDisplay && (
-            <span className="edge-whisper num">
-              {activeEdgeDisplay.region}
-              {activeEdgeDisplay.rttMs !== null && activeEdgeDisplay.rttMs !== undefined ? ` · ${activeEdgeDisplay.rttMs}ms` : ''}
+          <div className="header-meta-pill">
+            <span className="format-whisper num">
+              <span className="label-desktop">
+                {nativeHls && isVideoProgramme
+                  ? `${nativeEngineKind === 'safari' ? 'NATIVE HLS (Safari)' : 'NATIVE HLS (hls.js)'} · ${displayCodecLabel} · 48 kHz`
+                  : telemetry
+                    ? `${activeTransportTag} · ${displayCodecLabel} · ${telemetry.sampleRate / 1000} kHz`
+                    : `${transport === 'auto' ? 'LL-HLS' : activeTransportTag} · ${displayCodecLabel} · 48 kHz`}
+              </span>
+              <span className="label-mobile">{compactFormatLabel}</span>
             </span>
-          )}
-          <a className="icon-pill" href="/disco">
-            Disco
-          </a>
-          <button
-            className={`icon-pill ${view === 'signal' ? 'active' : ''}`}
-            onClick={() => setView((v) => (v === 'stage' ? 'signal' : 'stage'))}
-            aria-pressed={view === 'signal'}
-          >
-            {view === 'stage' ? 'Signal' : 'Stage'}
-          </button>
+            {activeEdgeDisplay && (
+              <span className="edge-whisper num">
+                {activeEdgeDisplay.region}
+                {activeEdgeDisplay.rttMs !== null && activeEdgeDisplay.rttMs !== undefined ? ` · ${activeEdgeDisplay.rttMs}ms` : ''}
+              </span>
+            )}
+          </div>
+
+          <div className="header-controls-pill">
+            {isVideoProgramme && (
+              <div className="buffer-switch" role="group" aria-label="Video delivery transport">
+                <button
+                  type="button"
+                  className={!nativeHls ? 'active' : ''}
+                  aria-pressed={!nativeHls}
+                  onClick={() => {
+                    if (nativeHls || hlsMode !== 'parts') switchToWebCodecs('parts', isActive || nativeHls);
+                  }}
+                  title="Needletail Stateless Blocking Parts LL-HLS over WebCodecs (lowest latency, 0 playlist reloads)"
+                >
+                  LL-HLS
+                </button>
+                <button
+                  type="button"
+                  className={nativeHls ? 'active' : ''}
+                  aria-pressed={nativeHls}
+                  onClick={() => {
+                    if (!nativeHls) switchToNativeHls();
+                  }}
+                  title="Browser native <video> HLS playback (AVFoundation on Safari, hls.js MSE on Chrome/Firefox)"
+                >
+                  Native
+                </button>
+              </div>
+            )}
+            <div className="buffer-switch" role="group" aria-label="Buffering recipe">
+              {BUFFER_PROFILES.map((bp) => (
+                <button
+                  key={bp.id}
+                  className={bufferProfile === bp.id ? 'active' : ''}
+                  onClick={() => handleSelectBufferProfile(bp.id)}
+                  title={bp.tip}
+                >
+                  <span className="label-desktop">{bp.label}</span>
+                  <span className="label-mobile">{bp.shortLabel}</span>
+                </button>
+              ))}
+            </div>
+            {!isCustomProgramme && (
+              <div className="codec-switch" role="group" aria-label="Live mesh stream codec">
+                <button
+                  className={refCodec === 'opus-custom' ? 'active' : ''}
+                  onClick={() => handleSelectRefCodec('opus-custom')}
+                >
+                  Opus 1ms
+                </button>
+                <button
+                  className={refCodec === 'flac' ? 'active' : ''}
+                  onClick={() => handleSelectRefCodec('flac')}
+                >
+                  FLAC
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -1160,13 +1563,35 @@ export function App() {
         {/* Primary View: Minimal Widescreen Theatre Stage (video + audio-only) */}
         <div
           ref={screenRef}
-          className={`screen-frame ${isActive ? 'live' : ''}`}
+          className={`screen-frame ${isActive ? 'live' : ''} ${autoHideChrome ? 'autohide' : ''} ${portraitFullscreen ? 'portrait-fs' : ''}`}
           style={{ display: view === 'stage' ? 'block' : 'none' }}
+          onClick={(e) => {
+            if (!isActive || !autoHideChrome) return;
+            const target = e.target as HTMLElement | null;
+            if (target?.closest('button, a, input, .transport-bar, .report-toast, .versions-popover')) return;
+            if (mastheadOpen) {
+              if (mastheadTimerRef.current !== null) {
+                window.clearTimeout(mastheadTimerRef.current);
+                mastheadTimerRef.current = null;
+              }
+              setMastheadOpen(false);
+            } else {
+              setMastheadOpen(true);
+            }
+          }}
+          onMouseEnter={() => {
+            if (autoHideChrome) setChromeHover(true);
+          }}
+          onMouseLeave={() => {
+            if (autoHideChrome) {
+              setChromeHover(false);
+              scheduleHideMasthead();
+            }
+          }}
         >
           <video
             ref={nativeVideoRef}
             className="stage-canvas"
-            controls
             autoPlay
             playsInline
             muted={muted}
@@ -1206,57 +1631,127 @@ export function App() {
             </button>
           )}
 
+          {isActive && audioBlocked && (
+            <button
+              type="button"
+              className="audio-unlock-pill"
+              onClick={() => {
+                void engineRef.current?.resumeAudio().then((ok) => {
+                  if (ok) setAudioBlocked(false);
+                });
+                const video = nativeVideoRef.current;
+                if (video && nativeHls) {
+                  video.muted = muted;
+                  video.volume = muted ? 0 : volume;
+                  void video.play().then(() => setAudioBlocked(false)).catch(() => undefined);
+                }
+              }}
+            >
+              <VolumeIcon muted={true} />
+              <span>Tap here to hear sound</span>
+            </button>
+          )}
+
+          {reportToast && (
+            <div className="report-toast" role="status">
+              <div className="report-toast-head">
+                <span>Metrics sent ({reportToast.id})</span>
+                <button
+                  type="button"
+                  className="report-toast-close"
+                  onClick={() => {
+                    setReportToast(null);
+                    setReportState('idle');
+                  }}
+                  aria-label="Close report confirmation"
+                >
+                  ×
+                </button>
+              </div>
+              <div className="report-toast-summary num">
+                {reportToast.summary}
+                {reportToast.location ? ` · ${reportToast.location}` : ''}
+              </div>
+              {reportNoteSaved ? (
+                <div className="report-toast-saved">Note attached — thank you!</div>
+              ) : (
+                <form className="report-toast-form" onSubmit={(e) => void handleSaveReportNote(e)}>
+                  <input
+                    type="text"
+                    placeholder="Your name (optional)"
+                    value={reportReporter}
+                    onChange={(e) => setReportReporter(e.target.value)}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Optional note (e.g. felt instant, Wi-Fi)"
+                    value={reportNote}
+                    onChange={(e) => setReportNote(e.target.value)}
+                  />
+                  <button type="submit">Attach</button>
+                </form>
+              )}
+            </div>
+          )}
+
           {error && <div className="stage-error">{error}</div>}
 
-          <div className="transport-bar">
-            <div className="transport-group">
-              <button
-                className="ctrl-btn"
-                onClick={handlePrimaryPlayToggle}
-                aria-label={isActive ? 'Stop' : 'Play'}
-                title={isActive ? 'Stop' : 'Play'}
-              >
-                {isActive ? <StopIcon /> : <PlayIcon size={14} />}
-              </button>
-
-              <button
-                className={`live-dot-btn ${isActive && !isBehindLive ? 'on' : ''} ${isBehindLive ? 'behind' : ''}`}
-                onClick={() => (isActive ? handleCatchUpToLive() : handlePrimaryPlayToggle())}
-                title={isBehindLive ? 'Catch up to live edge' : isActive ? 'Snap to live edge' : 'Play'}
-              >
-                <span className="live-dot" />
-                <span>
-                  {state === 'connecting' || state === 'buffering'
-                    ? state
-                    : isBehindLive
-                      ? 'Catch up'
-                      : 'LIVE'}
-                </span>
-              </button>
-
-              <div className="vol-wrap">
+          <div
+            className={`transport-bar ${barsVisible ? 'visible' : 'hidden'}`}
+            onTouchStart={() => {
+              if (view === 'stage' && autoHideChrome) setMastheadOpen(true);
+            }}
+          >
+            <div className="transport-main-row">
+              <div className="transport-group">
                 <button
                   className="ctrl-btn"
-                  onClick={handleToggleMute}
-                  aria-label={muted ? 'Unmute' : 'Mute'}
-                  title={muted ? 'Unmute' : 'Mute'}
+                  onClick={handlePrimaryPlayToggle}
+                  aria-label={isActive ? 'Stop' : 'Play'}
+                  title={isActive ? 'Stop' : 'Play'}
                 >
-                  <VolumeIcon muted={muted} />
+                  {isActive ? <StopIcon /> : <PlayIcon size={14} />}
                 </button>
-                <input
-                  className="vol-slider"
-                  type="range"
-                  aria-label="Volume"
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  value={muted ? 0 : volume}
-                  onChange={(e) => handleVolumeChange(Number(e.target.value))}
-                />
+
+                <button
+                  className={`live-dot-btn ${isActive && !isBehindLive ? 'on' : ''} ${isBehindLive ? 'behind' : ''}`}
+                  onClick={() => (isActive ? handleCatchUpToLive() : handlePrimaryPlayToggle())}
+                  title={isBehindLive ? 'Catch up to live edge' : isActive ? 'Snap to live edge' : 'Play'}
+                >
+                  <span className="live-dot" />
+                  <span>
+                    {state === 'connecting' || state === 'buffering'
+                      ? state
+                      : isBehindLive
+                        ? 'Catch up'
+                        : 'LIVE'}
+                  </span>
+                </button>
+
+                <div className="vol-wrap">
+                  <button
+                    className="ctrl-btn"
+                    onClick={handleToggleMute}
+                    aria-label={muted ? 'Unmute' : 'Mute'}
+                    title={muted ? 'Unmute' : 'Mute'}
+                  >
+                    <VolumeIcon muted={muted} />
+                  </button>
+                  <input
+                    className="vol-slider"
+                    type="range"
+                    aria-label="Volume"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={muted ? 0 : volume}
+                    onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                  />
+                </div>
               </div>
 
               {isActive && (
-                <div className="dvr-wrap" title={`30s live back-cache (${Math.round(dvrAvailable)}s buffered)`}>
+                <div className="dvr-wrap dvr-desktop" title={`30s live back-cache (${Math.round(dvrAvailable)}s buffered)`}>
                   <input
                     className="dvr-slider"
                     type="range"
@@ -1284,104 +1779,127 @@ export function App() {
                   </span>
                 </div>
               )}
+
+              <div className="transport-group transport-right">
+                {latencyLabel && (
+                  <span className={`latency-whisper num ${isTimeshifted ? 'behind' : ''}`}>
+                    {latencyLabel}
+                  </span>
+                )}
+                {abrVariantsDesc.length > 0 && (
+                  <div className="versions-wrap" ref={versionsWrapRef}>
+                    <button
+                      className={`ctrl-btn versions-btn ${versionsOpen ? 'active' : ''}`}
+                      onClick={() => setVersionsOpen((v) => !v)}
+                      aria-label="Stream versions"
+                      aria-expanded={versionsOpen}
+                      title={activeAbrVariant ? `Versions (${activeAbrVariant.label})` : 'Versions'}
+                    >
+                      <VersionsIcon />
+                      {activeAbrVariant && <span className="num" style={{ fontSize: 11 }}>{activeAbrVariant.label}</span>}
+                    </button>
+                    {versionsOpen && (
+                      <div className="versions-popover" role="menu" aria-label="Video versions">
+                        <div className="versions-head">Versions · NETINT Quadra</div>
+                        <button
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={effectiveAbrMode !== 'manual'}
+                          className={`versions-item ${effectiveAbrMode !== 'manual' ? 'active' : ''}`}
+                          onClick={() => handleSelectQuality('auto')}
+                        >
+                          <span className="versions-name">
+                            <span className="versions-dot" />
+                            Auto
+                          </span>
+                          <span className="versions-meta num">
+                            {activeAbrVariant ? activeAbrVariant.label : 'ABR'}
+                          </span>
+                        </button>
+                        {abrVariantsDesc.map((v) => {
+                          const isManualMatch = effectiveAbrMode === 'manual' && effectiveAbrSelectedIdx === v.index;
+                          const isCurrentLive = effectiveAbrActiveIdx === v.index;
+                          return (
+                            <button
+                              key={v.index}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={isManualMatch}
+                              className={`versions-item ${isManualMatch ? 'active' : ''} ${isCurrentLive ? 'current' : ''}`}
+                              onClick={() => handleSelectQuality(String(v.index))}
+                            >
+                              <span className="versions-name">
+                                <span className="versions-dot" />
+                                {v.label}
+                              </span>
+                              <span className="versions-meta num">
+                                {formatBitrateLabel(v.bandwidth)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className={`ctrl-btn hide-btn-desktop ${autoHideChrome ? 'active' : ''}`}
+                  onClick={() => {
+                    setAutoHideChrome((h) => {
+                      const next = !h;
+                      setMastheadOpen(!next);
+                      setChromeHover(false);
+                      return next;
+                    });
+                  }}
+                  aria-pressed={autoHideChrome}
+                  aria-label={autoHideChrome ? 'Keep bars visible' : 'Hide bars unless hovering'}
+                  title={autoHideChrome ? 'Auto-hide on (click to pin bars visible)' : 'Hide bars unless hovering'}
+                >
+                  <ChromeHideIcon hidden={autoHideChrome} />
+                </button>
+                <button
+                  className={`ctrl-btn ${portraitFullscreen ? 'active' : ''}`}
+                  onClick={handleToggleFullscreen}
+                  aria-label={portraitFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+                  aria-pressed={portraitFullscreen}
+                  title={portraitFullscreen ? 'Exit portrait fullscreen' : 'Fullscreen (rotates on portrait phones & hides menu)'}
+                >
+                  <FullscreenIcon />
+                </button>
+              </div>
             </div>
 
-            <div className="transport-group">
-              {isVideoProgramme && (
-                <div className="buffer-switch" role="group" aria-label="Video player engine">
-                  <button
-                    type="button"
-                    className={!nativeHls ? 'active' : ''}
-                    aria-pressed={!nativeHls}
-                    onClick={() => {
-                      if (nativeHls) switchToWebCodecs(undefined, true);
-                    }}
-                    title="Wavey Custom ultra-low-latency LL-HLS player"
-                  >
-                    Custom
-                  </button>
-                  <button
-                    type="button"
-                    className={nativeHls ? 'active' : ''}
-                    aria-pressed={nativeHls}
-                    onClick={() => {
-                      if (!nativeHls) switchToNativeHls();
-                    }}
-                    title="Browser native <video> HLS playback (AVFoundation on Safari, hls.js MSE on Chrome/Firefox)"
-                  >
-                    Native
-                  </button>
-                </div>
-              )}
-              {latencyLabel && (
-                <span className={`latency-whisper num ${isTimeshifted ? 'behind' : ''}`}>
-                  {latencyLabel}
+            {isActive && (
+              <div className="dvr-wrap dvr-mobile" title={`30s live back-cache (${Math.round(dvrAvailable)}s buffered)`}>
+                <input
+                  className="dvr-slider"
+                  type="range"
+                  aria-label="30-second live back-cache scrub"
+                  min={0}
+                  max={dvrMax}
+                  step={0.5}
+                  value={Math.max(0, Math.min(dvrMax, dvrMax - dvrBehind))}
+                  disabled={dvrAvailable < 1}
+                  style={{ background: scrubTrackBg }}
+                  onPointerDown={() => {
+                    scrubDraggingRef.current = true;
+                  }}
+                  onPointerUp={(e) => {
+                    scrubDraggingRef.current = false;
+                    commitScrub(Number((e.target as HTMLInputElement).value));
+                  }}
+                  onKeyUp={(e) => {
+                    commitScrub(Number((e.target as HTMLInputElement).value));
+                  }}
+                  onChange={(e) => handleScrubInput(Number(e.target.value))}
+                />
+                <span className={`dvr-offset num ${isTimeshifted ? 'behind' : ''}`}>
+                  {isTimeshifted ? `-${Math.round(dvrBehind)}s` : `${Math.round(dvrAvailable)}s`}
                 </span>
-              )}
-              {abrVariantsDesc.length > 0 && (
-                <div className="versions-wrap" ref={versionsWrapRef}>
-                  <button
-                    className={`ctrl-btn versions-btn ${versionsOpen ? 'active' : ''}`}
-                    onClick={() => setVersionsOpen((v) => !v)}
-                    aria-label="Stream versions"
-                    aria-expanded={versionsOpen}
-                    title={activeAbrVariant ? `Versions (${activeAbrVariant.label})` : 'Versions'}
-                  >
-                    <VersionsIcon />
-                  </button>
-                  {versionsOpen && (
-                    <div className="versions-popover" role="menu" aria-label="Video versions">
-                      <div className="versions-head">Versions</div>
-                      <button
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={telemetry?.abr?.mode !== 'manual'}
-                        className={`versions-item ${telemetry?.abr?.mode !== 'manual' ? 'active' : ''}`}
-                        onClick={() => handleSelectQuality('auto')}
-                      >
-                        <span className="versions-name">
-                          <span className="versions-dot" />
-                          Auto
-                        </span>
-                        <span className="versions-meta num">
-                          {activeAbrVariant ? activeAbrVariant.label : 'ABR'}
-                        </span>
-                      </button>
-                      {abrVariantsDesc.map((v) => {
-                        const isManualMatch = telemetry?.abr?.mode === 'manual' && telemetry.abr.selectedIndex === v.index;
-                        const isCurrentLive = telemetry?.abr?.activeIndex === v.index;
-                        return (
-                          <button
-                            key={v.index}
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={isManualMatch}
-                            className={`versions-item ${isManualMatch ? 'active' : ''} ${isCurrentLive ? 'current' : ''}`}
-                            onClick={() => handleSelectQuality(String(v.index))}
-                          >
-                            <span className="versions-name">
-                              <span className="versions-dot" />
-                              {v.label}
-                            </span>
-                            <span className="versions-meta num">
-                              {formatBitrateLabel(v.bandwidth)}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
-              <button
-                className="ctrl-btn"
-                onClick={handleToggleFullscreen}
-                aria-label="Fullscreen"
-                title="Fullscreen"
-              >
-                <FullscreenIcon />
-              </button>
-            </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -1765,6 +2283,26 @@ function MenuPeekIcon() {
       <path d="M5.5 8.5H13" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" opacity="0.72" />
       <circle cx="3.2" cy="8.5" r="1" fill="#ff2582" />
       <path d="M3 12H13" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" opacity="0.5" />
+    </svg>
+  );
+}
+
+function ChromeHideIcon({ hidden }: { hidden: boolean }) {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {hidden ? (
+        <>
+          <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+          <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+          <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+          <line x1="1" y1="1" x2="23" y2="23" />
+        </>
+      ) : (
+        <>
+          <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8Z" />
+          <circle cx="12" cy="12" r="3" />
+        </>
+      )}
     </svg>
   );
 }

@@ -176,14 +176,19 @@ export class PlayoutController {
 
     let got: number;
     const deficit = this.target - ring.size;
-    if (this.slowRate < 0.9999 && deficit > 960 && ring.size >= frames + 4) {
+    const midAllowed = this.target + Math.max(1920, Math.round(this.slack * 0.5));
+    if (this.slowRate < 0.9999 && deficit > 720 && ring.size >= frames + 4) {
       this.lastRate = this.slowRate;
       got = ring.readResampled(outputs, frames, this.slowRate, this.fracRef);
     } else if (this.fastRate > 1.0001 && ring.size > maxAllowed && ring.size >= frames + 8) {
-      const gear2Rate = Math.max(this.fastRate, 1.025);
+      const gear2Rate = Math.max(this.fastRate, 1.035);
       this.lastRate = gear2Rate;
       got = ring.readResampled(outputs, frames, gear2Rate, this.fracRef);
-    } else if (this.fastRate > 1.0001 && ring.size > this.target + 960 && ring.size >= frames + 8) {
+    } else if (this.fastRate > 1.0001 && ring.size > midAllowed && ring.size >= frames + 8) {
+      const gear15Rate = Math.max(this.fastRate, 1.015);
+      this.lastRate = gear15Rate;
+      got = ring.readResampled(outputs, frames, gear15Rate, this.fracRef);
+    } else if (this.fastRate > 1.0001 && ring.size > this.target + 720 && ring.size >= frames + 8) {
       this.lastRate = this.fastRate;
       got = ring.readResampled(outputs, frames, this.fastRate, this.fracRef);
     } else {
