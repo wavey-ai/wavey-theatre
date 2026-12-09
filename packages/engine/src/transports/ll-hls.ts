@@ -780,6 +780,56 @@ export class CustomLlHlsLane implements MediaTransport {
       }
     };
 
+    const refreshAuthFromMaster = async (): Promise<boolean> => {
+      if (!this.masterUrl || this.masterUrl === playlistUrl) return false;
+      cancelAll();
+      const masterPl = await this.fetchPlaylist(this.masterUrl, signal);
+      if (this.stopped || signal.aborted || gen !== this.loopGen) return false;
+      if (!masterPl.isMaster || masterPl.variants.length === 0) return false;
+      let nextVariantUri: string | undefined;
+      if (this.abr) {
+        this.abr.updateVariantUris(masterPl.variants);
+        nextVariantUri = this.abr.currentVariant?.uri;
+        this.emitAbrState();
+      } else {
+        nextVariantUri = masterPl.variants[0]?.uri;
+      }
+      if (!nextVariantUri) return false;
+      const refreshedUrl = resolvePartUrl(this.masterUrl, nextVariantUri);
+      this.mediaPlaylistUrl = refreshedUrl;
+      playlistUrl = refreshedUrl;
+      this.loadedMapUrl = '';
+      const pl = await this.fetchPlaylist(refreshedUrl, signal);
+      if (this.stopped || signal.aborted || gen !== this.loopGen) return false;
+      this.reportServerDvrWindow(pl);
+      if (pl.parts.length === 0) return false;
+      const latestPart = pl.parts[pl.parts.length - 1]!;
+      const latestMatch = latestPart.uri.match(/^(.*part)(\d+)(\.[a-z0-9]+.*)$/i);
+      if (!latestMatch) return false;
+      prefix = latestMatch[1]!;
+      suffix = latestMatch[3]!;
+      const headSeq = Number(latestMatch[2]);
+      // If we fell behind the live ring while refreshing auth, snap to newest keyframe; otherwise continue seamlessly!
+      if (headSeq - nextEmitSeq > Math.max(20, WINDOW * 2) || nextEmitSeq > headSeq + WINDOW) {
+        let idx = pl.parts.length - 1;
+        for (let i = pl.parts.length - 1; i >= Math.max(0, pl.parts.length - 20); i--) {
+          if (pl.parts[i]!.independent) {
+            idx = i;
+            break;
+          }
+        }
+        const m = pl.parts[idx]!.uri.match(/^(.*part)(\d+)(\.[a-z0-9]+.*)$/i);
+        const targetSeq = m ? Number(m[2]) : headSeq;
+        nextEmitSeq = targetSeq;
+        nextLaunchSeq = targetSeq;
+        caughtUpAudio = !initSeg?.video;
+        audioStartSeq = initSeg?.video ? Math.max(targetSeq, headSeq - 2) : targetSeq;
+      } else {
+        nextLaunchSeq = nextEmitSeq;
+      }
+      return true;
+    };
+
     const reanchorFromPlaylist = async (): Promise<boolean> => {
       cancelAll();
       const pl = await this.fetchPlaylist(playlistUrl, signal);
@@ -893,6 +943,31 @@ export class CustomLlHlsLane implements MediaTransport {
           this.handleEdgeControlStatus(res, false);
           return;
         }
+        if (res.status === 401 || res.status === 403) {
+          // Signed NTL1 ticket expired (e.g. after 30-120 min continuous playback): transparently re-fetch
+          // master.m3u8 to mint fresh tickets and keep streaming with zero freeze and zero spin-loop!
+          retries += 1;
+          if (retries > maxRetries) {
+            this.stop();
+            this.cfg.sink.onFailure({
+              kind: 'network',
+              message: `Edge auth expired (HTTP ${res.status}) and could not refresh`,
+              status: res.status,
+              recoverable: false,
+            });
+            return;
+          }
+          const refreshed = await refreshAuthFromMaster().catch(() => false);
+          if (refreshed) {
+            retries = 0;
+            consecutiveTimeouts = 0;
+            fillWindow();
+            continue;
+          }
+          await sleepMs(Math.min(500, 120 * retries), signal).catch(() => undefined);
+          fillWindow();
+          continue;
+        }
         if (res.status === 404 || res.status === 503) {
           // Sequence fell behind ring or session restarted: re-anchor cleanly from playlist once.
           retries += 1;
@@ -911,6 +986,13 @@ export class CustomLlHlsLane implements MediaTransport {
           continue;
         }
         if (!res.ok || !bytes) {
+          retries += 1;
+          if (retries > maxRetries) {
+            await sleepMs(Math.min(500, 80 * retries), signal).catch(() => undefined);
+            retries = 0;
+          } else {
+            await sleepMs(40 * retries, signal).catch(() => undefined);
+          }
           nextEmitSeq += 1;
           this.cfg.sink.onLoss(1);
           fillWindow();

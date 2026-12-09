@@ -1064,4 +1064,90 @@ describe('Edge-seeking Adaptive buffer profile & 3-gear catch-up', () => {
     ctl.render(ring, out, 128);
     expect(ctl.lastRate).toBeCloseTo(1.035, 5);
   });
+
+  it('auto-refreshes expired NTL1 edge ticket from master.m3u8 on HTTP 401 without spinning onLoss', async () => {
+    const initBytes = buildInitSegment({
+      video: { trackId: 1, timescale: 90_000, sampleEntry: 'vp08', width: 640, height: 360 },
+      audio: { trackId: 2, sampleRate: 48_000, channels: 2, bits: 24 },
+    });
+    const pcm = encodeInterleavedS24Le([new Float32Array(480).fill(0.1), new Float32Array(480).fill(0.1)]);
+    const makePart = (seq: number) =>
+      concatBytes([
+        buildMediaFragment({
+          sequenceNumber: seq,
+          trackId: 1,
+          baseDecodeTime: seq * 3600,
+          samples: [{ duration: 3600, isKeyframe: true, data: new Uint8Array([0x20, seq & 0xff]) }],
+        }),
+        buildMediaFragment({
+          sequenceNumber: seq,
+          trackId: 2,
+          baseDecodeTime: seq * 480,
+          samples: [{ duration: 480, isKeyframe: true, data: pcm }],
+        }),
+      ]);
+
+    let masterFetches = 0;
+    let losses = 0;
+    let activeToken = 'tok1';
+    const videoSeqs: number[] = [];
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/master.m3u8')) {
+        masterFetches += 1;
+        const tok = masterFetches === 1 ? 'tok1' : 'tok2';
+        activeToken = tok;
+        const body = `#EXTM3U\n#EXT-X-VERSION:10\n#EXT-X-STREAM-INF:BANDWIDTH=6500000,RESOLUTION=1920x1080\nhttps://edge.test/live/101/stream.m3u8?t=${tok}\n`;
+        return new Response(body, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
+      }
+      if (url.includes('/stream.m3u8')) {
+        const tok = new URL(url).searchParams.get('t') ?? '';
+        const body = `#EXTM3U\n#EXT-X-VERSION:10\n#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES\n#EXT-X-PART-INF:PART-TARGET=0.040\n#EXT-X-MAP:URI="init.mp4?t=${tok}"\n#EXT-X-PART:DURATION=0.040,URI="part100.mp4?t=${tok}",INDEPENDENT=YES\n#EXT-X-PART:DURATION=0.040,URI="part101.mp4?t=${tok}"\n`;
+        return new Response(body, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
+      }
+      if (url.includes('init.mp4')) {
+        return new Response(initBytes, { status: 200 });
+      }
+      const m = url.match(/part(\d+)\.mp4\?t=([^&]+)/);
+      if (m) {
+        const seq = Number(m[1]);
+        const tok = m[2];
+        // Expire tok1 starting at part 102!
+        if (tok === 'tok1' && seq >= 102) {
+          return new Response('{"error":"edge auth ticket expired"}', { status: 401 });
+        }
+        if (seq > 106) {
+          return new Promise<Response>(() => {});
+        }
+        return new Response(makePart(seq), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const lane = new CustomLlHlsLane({
+      url: 'https://router.test/live/3002/master.m3u8',
+      mode: 'parts',
+      fetchImpl: fakeFetch,
+      sink: {
+        onUnits: () => {},
+        onVideoUnits: (v) => {
+          for (const u of v) videoSeqs.push(u.ptsUs);
+        },
+        onLoss: (n) => {
+          losses += n;
+        },
+        onArrivalGap: () => {},
+        onFailure: () => {},
+      },
+    });
+    await lane.start();
+    await new Promise((r) => setTimeout(r, 120));
+    lane.stop();
+
+    expect(masterFetches).toBeGreaterThanOrEqual(2);
+    expect(activeToken).toBe('tok2');
+    expect(losses).toBe(0);
+    expect(videoSeqs.length).toBeGreaterThanOrEqual(5);
+  });
 });

@@ -84,6 +84,24 @@ export class AbrController {
     return this.variants;
   }
 
+  /** Refreshes signed variant URIs in-place (e.g. after NTL1 ticket expiry) without losing ABR state. */
+  updateVariantUris(freshVariants: readonly HlsVariant[]): void {
+    const sorted = freshVariants.slice().sort((a, b) => a.bandwidth - b.bandwidth);
+    if (sorted.length === this.variants.length) {
+      for (let i = 0; i < this.variants.length; i++) {
+        this.variants[i] = { ...this.variants[i]!, uri: sorted[i]!.uri };
+      }
+      return;
+    }
+    for (let i = 0; i < this.variants.length; i++) {
+      const cur = this.variants[i]!;
+      const match = sorted.find(
+        (v) => (cur.height !== undefined && v.height === cur.height) || v.bandwidth === cur.bandwidth,
+      );
+      if (match) this.variants[i] = { ...cur, uri: match.uri };
+    }
+  }
+
   get mode(): 'auto' | 'manual' {
     return this.manualIdx === null ? 'auto' : 'manual';
   }

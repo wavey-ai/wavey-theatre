@@ -46,3 +46,10 @@ Chronological record of architectural decisions, root-cause findings, and live h
   - Redesigned mobile Theatre (`<= 900px`) with Bitneedle-style frosted glass floating pills (`WAVEY` nav pill, format/4K/FPS/edge telemetry pill, LL-HLS/Native + Ultra/Adapt/Stable pill, floating bottom transport + full-width 30s DVR dock) with 4.5 s tap-to-reveal auto-hide and eye pin toggle.
   - Fullscreen button on tall portrait viewports (`height/width >= 1.3`) toggles centered 90°-rotated full-bleed landscape cinema mode and immediately hides all menus (auto-exits on physical landscape rotation).
   - Added one-click **Send metrics** button posting live playback telemetry to `POST https://api.wavey.io/v1/telemetry/report` (stored in D1, viewable at `GET /v1/admin/viewer-reports?format=html`).
+
+### 6. Automatic NTL1 Ticket Refresh on HTTP 401/403 (30-Minute Soak Fix)
+- **Context:** After 30 continuous minutes on iPhone 18 Pro Max (`45,138` decoded frames, `99.0%` rendered, `24.0 MiB` flat back-cache, `0` rAF stalls), the signed NTL1 edge ticket (`ttlS: 1800`) expired. `directBlockingPartsLoop` fell into `if (!res.ok || !bytes)` and spun at `~330 req/s`, flooding `onLoss(1)` and freezing video while `state` stayed `"playing"`.
+- **Decision:**
+  - Added `AbrController.updateVariantUris()` (`packages/engine/src/abr.ts`) and `refreshAuthFromMaster()` in `CustomLlHlsLane` (`packages/engine/src/transports/ll-hls.ts`): on HTTP `401`/`403`, re-fetch `master.m3u8` to mint fresh signed tickets, swap active variant/part suffixes in-place, and resume seamlessly at the live edge with zero freeze and zero spin-loop.
+  - Added retry backoff guard to `if (!res.ok || !bytes)` so unexpected HTTP errors can never spin-loop `onLoss`.
+  - Added unit test verifying transparent `401` recovery (`37/37` tests passing).
