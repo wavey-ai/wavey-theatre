@@ -133,13 +133,15 @@ export class PlayoutController {
   fadeInTotal = 192;
   fracRef = { v: 0 };
   lastRate = 1.0;
+  catchingUp = false;
+  cooldownFrames = 0;
 
   constructor(
     targetFrames: number,
     slackFrames: number,
-    slowRate = 0.9985,
-    fastRate = 1.0015,
-    hardOverFrames = 13440,
+    slowRate = 1.0,
+    fastRate = 1.015,
+    hardOverFrames = 15360,
   ) {
     this.target = targetFrames;
     this.slack = slackFrames;
@@ -172,25 +174,37 @@ export class PlayoutController {
       this.droppedFrames += ring.skip(ring.size - this.target);
       this.fracRef.v = 0;
       this.fadeInLeft = Math.max(this.fadeInLeft, 192);
+      this.catchingUp = false;
+      this.cooldownFrames = 240000; // 5s at 48 kHz
+    }
+
+    if (this.cooldownFrames > 0) {
+      this.cooldownFrames = Math.max(0, this.cooldownFrames - frames);
+    }
+
+    // Hysteresis-latched one-shot catch-up: keep exact 1.0000x sample-accurate pitch
+    // during normal playback so music never experiences variable-pitch warble.
+    const releaseLevel = this.target + Math.max(1680, Math.round(this.slack * 0.2));
+    if (!this.catchingUp) {
+      if (
+        this.fastRate > 1.0001 &&
+        this.cooldownFrames === 0 &&
+        ring.size > maxAllowed &&
+        ring.size >= frames + 8
+      ) {
+        this.catchingUp = true;
+      }
+    } else if (ring.size <= releaseLevel || ring.size < frames + 8 || this.fastRate <= 1.0001) {
+      this.catchingUp = false;
+      this.fracRef.v = 0;
+      this.cooldownFrames = 240000; // Lock at exact 1.0000x for >=5s after adjustment
     }
 
     let got: number;
-    const deficit = this.target - ring.size;
-    const midAllowed = this.target + Math.max(1920, Math.round(this.slack * 0.5));
-    if (this.slowRate < 0.9999 && deficit > 720 && ring.size >= frames + 4) {
-      this.lastRate = this.slowRate;
-      got = ring.readResampled(outputs, frames, this.slowRate, this.fracRef);
-    } else if (this.fastRate > 1.0001 && ring.size > maxAllowed && ring.size >= frames + 8) {
-      const gear2Rate = Math.max(this.fastRate, 1.035);
-      this.lastRate = gear2Rate;
-      got = ring.readResampled(outputs, frames, gear2Rate, this.fracRef);
-    } else if (this.fastRate > 1.0001 && ring.size > midAllowed && ring.size >= frames + 8) {
-      const gear15Rate = Math.max(this.fastRate, 1.015);
-      this.lastRate = gear15Rate;
-      got = ring.readResampled(outputs, frames, gear15Rate, this.fracRef);
-    } else if (this.fastRate > 1.0001 && ring.size > this.target + 720 && ring.size >= frames + 8) {
-      this.lastRate = this.fastRate;
-      got = ring.readResampled(outputs, frames, this.fastRate, this.fracRef);
+    if (this.catchingUp) {
+      const catchRate = Math.min(this.fastRate, 1.02);
+      this.lastRate = catchRate;
+      got = ring.readResampled(outputs, frames, catchRate, this.fracRef);
     } else {
       this.fracRef.v = 0;
       this.lastRate = 1.0;

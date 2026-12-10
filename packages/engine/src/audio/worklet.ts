@@ -140,9 +140,9 @@ class PlayoutController {
   constructor(targetFrames, slackFrames, slowRate, fastRate, hardOverFrames) {
     this.target = targetFrames;
     this.slack = slackFrames;
-    this.slowRate = typeof slowRate === 'number' ? slowRate : 0.9985;
-    this.fastRate = typeof fastRate === 'number' ? fastRate : 1.0015;
-    this.hardOver = typeof hardOverFrames === 'number' ? hardOverFrames : 13440;
+    this.slowRate = typeof slowRate === 'number' ? slowRate : 1.0;
+    this.fastRate = typeof fastRate === 'number' ? fastRate : 1.015;
+    this.hardOver = typeof hardOverFrames === 'number' ? hardOverFrames : 15360;
     this.state = 'buffering';
     this.underruns = 0;
     this.droppedFrames = 0;
@@ -152,6 +152,8 @@ class PlayoutController {
     this.fadeInTotal = 192;
     this.fracRef = { v: 0 };
     this.lastRate = 1.0;
+    this.catchingUp = false;
+    this.cooldownFrames = 0;
   }
   render(ring, outputs, frames) {
     if (this.state === 'idle') {
@@ -176,30 +178,30 @@ class PlayoutController {
       this.droppedFrames += ring.skip(ring.size - this.target);
       this.fracRef.v = 0;
       this.fadeInLeft = Math.max(this.fadeInLeft, 192);
+      this.catchingUp = false;
+      this.cooldownFrames = 240000;
+    }
+    if (this.cooldownFrames > 0) {
+      this.cooldownFrames = Math.max(0, this.cooldownFrames - frames);
+    }
+    const releaseLevel = this.target + Math.max(1680, Math.round(this.slack * 0.2));
+    if (!this.catchingUp) {
+      if (this.fastRate > 1.0001 && this.cooldownFrames === 0 && ring.size > maxAllowed && ring.size >= frames + 8) {
+        this.catchingUp = true;
+      }
+    } else if (ring.size <= releaseLevel || ring.size < frames + 8 || this.fastRate <= 1.0001) {
+      this.catchingUp = false;
+      this.fracRef.v = 0;
+      this.cooldownFrames = 240000;
     }
     let got;
-    const deficit = this.target - ring.size;
-    const midAllowed = this.target + Math.max(1920, Math.round(this.slack * 0.5));
-    if (this.slowRate < 0.9999 && deficit > 720 && ring.size >= frames + 4) {
-      // Recipe-controlled gentle cushion growth (Adaptive: 0.996x; Ultra-Low: 0.988x).
-      this.lastRate = this.slowRate;
-      got = ring.readResampled(outputs, frames, this.slowRate, this.fracRef);
-    } else if (this.fastRate > 1.0001 && ring.size > maxAllowed && ring.size >= frames + 8) {
-      // Gear 2 above maxAllowed: brisk smooth edge-chase (1.035x drains 35 ms/s cleanly without clicks).
-      const gear2Rate = Math.max(this.fastRate, 1.035);
-      this.lastRate = gear2Rate;
-      got = ring.readResampled(outputs, frames, gear2Rate, this.fracRef);
-    } else if (this.fastRate > 1.0001 && ring.size > midAllowed && ring.size >= frames + 8) {
-      // Gear 1.5 above target + half-slack: fights back toward live edge (1.015x drains 15 ms/s).
-      const gear15Rate = Math.max(this.fastRate, 1.015);
-      this.lastRate = gear15Rate;
-      got = ring.readResampled(outputs, frames, gear15Rate, this.fracRef);
-    } else if (this.fastRate > 1.0001 && ring.size > this.target + 720 && ring.size >= frames + 8) {
-      // Gear 1 whenever > +15 ms above target (Adaptive: 1.006x; Ultra-Low: 1.012x).
-      this.lastRate = this.fastRate;
-      got = ring.readResampled(outputs, frames, this.fastRate, this.fracRef);
+    if (this.catchingUp) {
+      // One-shot smooth catch-up only when buffer genuinely overflows slack, then locked to 1.000x.
+      const catchRate = Math.min(this.fastRate, 1.02);
+      this.lastRate = catchRate;
+      got = ring.readResampled(outputs, frames, catchRate, this.fracRef);
     } else {
-      // Strict 1.000x bit-exact sample copy (always used by Stable, and inside target band for Adaptive/Ultra-Low).
+      // Strict 1.000x bit-exact sample copy (zero pitch warble during steady-state playback).
       this.fracRef.v = 0;
       this.lastRate = 1.0;
       got = ring.read(outputs, frames);

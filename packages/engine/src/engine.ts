@@ -82,30 +82,30 @@ interface BufferRecipeSpec {
 }
 
 export const BUFFER_RECIPES: Readonly<Record<BufferProfile, BufferRecipeSpec>> = {
-  // Tight live monitoring / talkback: subtle ±1.2% glide keeps you pinned near the edge.
+  // Tight live monitoring / talkback: locked 1.000x steady pitch, brief one-shot catch-up only if backed up >140ms.
   'ultra-low': {
     udpInitMs: 24,
     hlsInitMs: 85,
-    udpCapMs: 200,
-    hlsCapMs: 280,
-    slackMs: 90,
-    hardOverMs: 120,
-    headroomMs: 28,
-    slowRate: 0.988,
-    fastRate: 1.012,
+    udpCapMs: 220,
+    hlsCapMs: 320,
+    slackMs: 140,
+    hardOverMs: 180,
+    headroomMs: 32,
+    slowRate: 1.0,
+    fastRate: 1.02,
   },
-  // Edge-Seeking Adaptive (default): fights to stay pinned to the live edge,
-  // expands immediately on real jitter/underruns, and hunts back down as soon as the link settles.
+  // Broadcast Adaptive (default): locked 1.000x bit-exact pitch during normal jitter;
+  // brief one-shot catch-up only if buffer genuinely overflows +220ms after a network hiccup.
   adaptive: {
-    udpInitMs: 32,
-    hlsInitMs: 75,
-    udpCapMs: 320,
-    hlsCapMs: 480,
-    slackMs: 80,
-    hardOverMs: 140,
-    headroomMs: 35,
-    slowRate: 0.996,
-    fastRate: 1.006,
+    udpInitMs: 36,
+    hlsInitMs: 95,
+    udpCapMs: 360,
+    hlsCapMs: 560,
+    slackMs: 220,
+    hardOverMs: 320,
+    headroomMs: 45,
+    slowRate: 1.0,
+    fastRate: 1.015,
   },
   // Broadcast / Hi-Fi Zero-Warp: strict 1.000x sample-exact clock (zero speed-up or slow-down ever).
   stable: {

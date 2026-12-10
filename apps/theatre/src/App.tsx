@@ -1,4 +1,21 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import waveyMarkUrl from './assets/wavey-mark.png';
+import {
+  applyPaperOverlayCanvas,
+  BitneedleGpuGrader,
+  CinemaGrainEngine,
+  FILM_PRESETS,
+  GRAIN_STOCK_IDS,
+  GRAIN_STOCK_PRESETS,
+  isGpuLook,
+  LENS_PRESET_IDS,
+  LENS_PRESETS,
+  normalizeFilterSpec,
+  PRINT_PRESET_IDS,
+  PRINT_PRESETS,
+  STUDIO_PRESET_IDS,
+  type FilterSpec,
+} from './theatre-filters';
 import type Hls from 'hls.js';
 import {
   WaveyPlayerEngine,
@@ -201,6 +218,9 @@ function inferInitialRefCodec(programmeId: string, boot: WaveyPlayBootstrap | nu
 export function App() {
   const boot = getPlayBootstrap();
   const initialParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
+  const initialVodUrl = (initialParams.get('vod') || '').trim();
+  const initialVodTitle = (initialParams.get('title') || '').trim();
+  const isVodTimeline = Boolean(initialVodUrl);
   const initialProgrammeId = readInitialProgrammeId(boot);
   const initialEdges = boot?.edges && boot.edges.length > 0 ? boot.edges.map(toMeshEdgeInfo) : DEFAULT_GLOBAL_EDGES;
   const initialRegion = initialParams.get('region');
@@ -234,8 +254,8 @@ export function App() {
   );
   const initialLossPct = Number(initialParams.get('loss') ?? '0') || 0;
   const initialWrqDeadline = Number(initialParams.get('deadline') ?? '80') || 80;
-  const [nativeHls, setNativeHls] = useState<boolean>(initialParams.get('player') === 'native' || initialHls === 'native');
-  const [nativeHlsUrl, setNativeHlsUrl] = useState<string>('');
+  const [nativeHls, setNativeHls] = useState<boolean>(isVodTimeline || initialParams.get('player') === 'native' || initialHls === 'native');
+  const [nativeHlsUrl, setNativeHlsUrl] = useState<string>(initialVodUrl);
   const [nativeEngineKind, setNativeEngineKind] = useState<'safari' | 'hlsjs' | null>(null);
   const [nativeLevels, setNativeLevels] = useState<{ index: number; width?: number; height?: number; bandwidth: number; label: string }[]>([]);
   const [nativeLevelMode, setNativeLevelMode] = useState<'auto' | 'manual'>('manual');
@@ -272,6 +292,7 @@ export function App() {
   const [autoHideChrome, setAutoHideChrome] = useState<boolean>(isCompactMobileInit);
   const [chromeHover, setChromeHover] = useState(false);
   const [mastheadOpen, setMastheadOpen] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [portraitFullscreen, setPortraitFullscreen] = useState(false);
   const [reportState, setReportState] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle');
   const [reportToast, setReportToast] = useState<{ id: string; summary: string; location: string } | null>(null);
@@ -279,10 +300,44 @@ export function App() {
   const [reportNote, setReportNote] = useState('');
   const [reportNoteSaved, setReportNoteSaved] = useState(false);
   const [versionsOpen, setVersionsOpen] = useState(false);
+  const [fxOpen, setFxOpen] = useState(false);
+  const [filterSpec, setFilterSpec] = useState<FilterSpec>(() => {
+    try {
+      return normalizeFilterSpec(JSON.parse(localStorage.getItem('wavey_theatre_filter') || 'null'));
+    } catch {
+      return {
+        preset: 'off',
+        lens: 'none',
+        grainStock: 'none',
+        print: 'none',
+        intensity: 1.0,
+        grain: 0,
+        paper: 0,
+        printAmount: 1.0,
+      };
+    }
+  });
+  const [fxTab, setFxTab] = useState<'studio' | 'print' | 'lens' | 'grain'>(() => {
+    if (filterSpec.print && filterSpec.print !== 'none') return 'print';
+    if (filterSpec.lens && filterSpec.lens !== 'none') return 'lens';
+    if (filterSpec.grainStock && filterSpec.grainStock !== 'none') return 'grain';
+    return 'studio';
+  });
+  const [vodPaused, setVodPaused] = useState<boolean>(initialParams.get('autoplay') === '0');
+  const [vodTime, setVodTime] = useState<number>(0);
+  const [vodDuration, setVodDuration] = useState<number>(0);
+  const [vodLoop, setVodLoop] = useState<boolean>(initialParams.get('loop') !== '0');
   const [error, setError] = useState('');
   const scrubDraggingRef = useRef(false);
   const mastheadTimerRef = useRef<number | null>(null);
   const versionsWrapRef = useRef<HTMLDivElement | null>(null);
+  const fxDrawerRef = useRef<HTMLDivElement | null>(null);
+  const fxCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const grainCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const paperCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const gpuGraderRef = useRef<BitneedleGpuGrader | null>(null);
+  const grainEngineRef = useRef<CinemaGrainEngine | null>(null);
+  const fxThumbMapRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
 
   useEffect(() => {
     const engine = new WaveyPlayerEngine();
@@ -390,6 +445,7 @@ export function App() {
   // Auto-start playback immediately when navigating directly to a stream (e.g. from Disco or Ops Observer)
   // so the viewer doesn't have to click Play a second time. Pass ?autoplay=0 to opt out.
   useEffect(() => {
+    if (isVodTimeline) return; // Saved VOD has its own dedicated persistent <video> lifecycle below
     if (autoStartedRef.current) return;
     if (initialParams.get('autoplay') === '0') return;
     const hasStreamTarget = Boolean(programmeId.trim() || boot?.programme);
@@ -397,7 +453,60 @@ export function App() {
     if (meshEdges.length === 0) return;
     autoStartedRef.current = true;
     void handleConnectLive();
-  }, [meshEdges.length, programmeId]);
+  }, [meshEdges.length, programmeId, isVodTimeline]);
+
+  // Dedicated persistent lifecycle for Saved Timeline VODs (`/play/saved?vod=...`):
+  // Loads `video.src` ONCE so pausing NEVER tears down the video or loses playback position/buffer!
+  useEffect(() => {
+    if (!isVodTimeline || !initialVodUrl) return;
+    const video = nativeVideoRef.current;
+    if (!video) return;
+    let cancelled = false;
+    setNativeEngineKind('safari');
+    video.crossOrigin = 'anonymous';
+    video.loop = vodLoop;
+    video.preload = 'auto';
+    video.controls = false;
+    video.muted = muted;
+    video.volume = muted ? 0 : volume;
+    video.src = initialVodUrl;
+    video.load();
+    if (initialParams.get('autoplay') !== '0') {
+      void video.play().catch(() => {
+        if (cancelled) return;
+        video.muted = true;
+        setAudioBlocked(true);
+        void video.play().catch(() => {
+          if (!cancelled) setVodPaused(true);
+        });
+      });
+    } else {
+      setVodPaused(true);
+    }
+    return () => {
+      cancelled = true;
+      teardownNativeVideo();
+    };
+  }, [isVodTimeline, initialVodUrl]);
+
+  useEffect(() => {
+    if (!isVodTimeline || !nativeVideoRef.current) return;
+    nativeVideoRef.current.loop = vodLoop;
+  }, [isVodTimeline, vodLoop]);
+
+  // Spacebar toggles pause/resume cleanly on Saved Timeline VODs
+  useEffect(() => {
+    if (!isVodTimeline) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.code !== 'Space') return;
+      const tag = (ev.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return;
+      ev.preventDefault();
+      handlePrimaryPlayToggle();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isVodTimeline, muted, volume]);
 
   // Unlock Web Audio / Native video on the first genuine user gesture (touchend/click/keydown — iOS Safari
   // ignores pointerdown for AudioContext.resume(), so keep listening until resumeAudio actually succeeds!).
@@ -428,16 +537,44 @@ export function App() {
     };
   }, [audioBlocked, nativeHls, muted, volume]);
 
-  // On mobile auto-hide, keep the Bitneedle pill chrome visible for 4.5s after touch/start, then fade cleanly.
+  // Sync browser fullscreen state (including Esc exit) and auto-hide chrome in fullscreen.
+  useEffect(() => {
+    const onFsChange = () => {
+      const fs = Boolean(document.fullscreenElement);
+      setIsFullscreen(fs);
+      if (fs) {
+        setAutoHideChrome(true);
+        setChromeHover(false);
+        setMastheadOpen(false);
+      } else {
+        setAutoHideChrome(isCompactMobileInit);
+        setChromeHover(false);
+        setMastheadOpen(true);
+        if (mastheadTimerRef.current !== null) {
+          window.clearTimeout(mastheadTimerRef.current);
+          mastheadTimerRef.current = null;
+        }
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange as EventListener);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange as EventListener);
+    };
+  }, [isCompactMobileInit]);
+
+  // Auto-hide bars after inactivity when autoHideChrome (fullscreen or mobile) is active.
   useEffect(() => {
     const playingNow = state === 'playing' || state === 'buffering' || state === 'connecting';
-    if (view !== 'stage' || !playingNow || !autoHideChrome || !mastheadOpen) return;
+    const fsNow = isFullscreen || portraitFullscreen;
+    if (view !== 'stage' || (!playingNow && !fsNow) || !autoHideChrome || !mastheadOpen) return;
     if (mastheadTimerRef.current !== null) window.clearTimeout(mastheadTimerRef.current);
     mastheadTimerRef.current = window.setTimeout(() => {
       setMastheadOpen(false);
       mastheadTimerRef.current = null;
-    }, 4500);
-  }, [view, state, autoHideChrome, mastheadOpen]);
+    }, fsNow ? 2200 : 4500);
+  }, [view, state, autoHideChrome, mastheadOpen, isFullscreen, portraitFullscreen]);
 
   useEffect(() => {
     if (view === 'stage' && !meter) {
@@ -462,6 +599,41 @@ export function App() {
       })
       .catch(() => undefined);
   }, [boot, edgeRouterUrl, programmeId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('wavey_theatre_filter', JSON.stringify(filterSpec));
+    } catch {}
+  }, [filterSpec]);
+
+  useEffect(() => {
+    if (!fxOpen) return;
+    const onDown = (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest('.fx-toggle-btn')) return;
+      if (fxDrawerRef.current && !fxDrawerRef.current.contains(target)) {
+        setFxOpen(false);
+      }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setFxOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [fxOpen]);
+
+  useEffect(() => {
+    return () => {
+      gpuGraderRef.current?.destroy();
+      gpuGraderRef.current = null;
+      grainEngineRef.current?.destroy();
+      grainEngineRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!versionsOpen) return;
@@ -512,13 +684,15 @@ export function App() {
   const nearestEdge = meshEdges.find((e) => e.healthy) ?? meshEdges[0];
   const activeEdgeDisplay =
     (selectedEdges.length > 0 ? meshEdges.find((e) => e.id === selectedEdges[0]) : undefined) ?? nearestEdge;
-  const isActive = state === 'playing' || state === 'buffering' || state === 'connecting';
+  const isActive = isVodTimeline ? !vodPaused : state === 'playing' || state === 'buffering' || state === 'connecting';
   const hasVideo = Boolean(telemetry?.video?.decodedFrames);
   const isCustomProgramme =
     Boolean(programmeId.trim()) &&
     !['opus', 'flac', '2001', '3001'].includes(programmeId.trim().toLowerCase());
-  const isVideoProgramme = isCustomProgramme && programmeInfo?.category === 'video';
-  const displayCodecLabel = telemetry
+  const isVideoProgramme = isVodTimeline || (isCustomProgramme && programmeInfo?.category === 'video');
+  const displayCodecLabel = isVodTimeline
+    ? '4K H.264 · AAC · Buffered Loop'
+    : telemetry
     ? telemetry.video
       ? `H.264 ${telemetry.video.width}×${telemetry.video.height} · ${formatCodecTag(telemetry.codec)}`
       : formatCodecTag(telemetry.codec)
@@ -527,7 +701,9 @@ export function App() {
       : isCustomProgramme && programmeInfo?.codec
         ? formatCodecTag(programmeInfo.codec)
         : formatCodecTag(refCodec);
-  const displayTitle = isCustomProgramme
+  const displayTitle = isVodTimeline
+    ? initialVodTitle || 'Saved Timeline'
+    : isCustomProgramme
     ? programmeInfo && programmeInfo.requestedId === programmeId.trim() && programmeInfo.foundInDb
       ? programmeInfo.name
       : programmeId.trim()
@@ -549,6 +725,7 @@ export function App() {
   }
 
   function buildNativeHlsUrl(overrideEdges?: string[]): string {
+    if (isVodTimeline) return initialVodUrl;
     const targetEdge = resolveTargetEdge(overrideEdges);
     const edgeOrigin = targetEdge?.origin ?? edgeRouterUrl;
     const cleanId = programmeId.trim();
@@ -608,6 +785,7 @@ export function App() {
   }
 
   useEffect(() => {
+    if (isVodTimeline) return;
     const video = nativeVideoRef.current;
     if (!nativeHls || !isVideoProgramme || !nativeHlsUrl || !isActive || !video) {
       teardownNativeVideo();
@@ -642,11 +820,17 @@ export function App() {
             return;
           }
           setNativeEngineKind('hlsjs');
+          const pitchVid = video as HTMLVideoElement & {
+            preservesPitch?: boolean;
+            webkitPreservesPitch?: boolean;
+          };
+          pitchVid.preservesPitch = true;
+          pitchVid.webkitPreservesPitch = true;
           const hls = new Hls({
             lowLatencyMode: true,
-            liveSyncDuration: bufferProfile === 'ultra-low' ? 0.25 : bufferProfile === 'stable' ? 1.2 : 0.35,
-            liveMaxLatencyDuration: bufferProfile === 'ultra-low' ? 0.75 : bufferProfile === 'stable' ? 3.0 : 1.0,
-            maxLiveSyncPlaybackRate: bufferProfile === 'ultra-low' ? 1.4 : bufferProfile === 'stable' ? 1.05 : 1.3,
+            liveSyncDuration: bufferProfile === 'ultra-low' ? 0.35 : bufferProfile === 'stable' ? 1.4 : 0.6,
+            liveMaxLatencyDuration: bufferProfile === 'ultra-low' ? 1.2 : bufferProfile === 'stable' ? 3.5 : 2.2,
+            maxLiveSyncPlaybackRate: bufferProfile === 'ultra-low' ? 1.04 : 1.0,
             liveDurationInfinity: true,
             backBufferLength: 20,
             manifestLoadingMaxRetry: 6,
@@ -762,6 +946,24 @@ export function App() {
       }
       tryPlay();
     };
+
+    // Saved Timeline VOD mode: YouTube-style HTTP Range buffered looping <video> with zero real-time LL-HLS constraints.
+    if (isVodTimeline || /\.mp4($|\?)/i.test(nativeHlsUrl)) {
+      setNativeEngineKind('safari');
+      video.crossOrigin = 'anonymous';
+      video.loop = initialParams.get('loop') !== '0';
+      video.preload = 'auto';
+      video.controls = true;
+      video.src = nativeHlsUrl;
+      video.load();
+      tryPlay();
+      return () => {
+        cancelled = true;
+        video.loop = false;
+        video.controls = false;
+        teardownNativeVideo();
+      };
+    }
 
     if (video.canPlayType('application/vnd.apple.mpegurl') !== '') {
       setNativeEngineKind('safari');
@@ -1073,9 +1275,9 @@ export function App() {
     engineRef.current?.setBufferProfile(next);
     const hls = hlsInstanceRef.current;
     if (hls) {
-      hls.config.liveSyncDuration = next === 'ultra-low' ? 0.25 : next === 'stable' ? 1.2 : 0.35;
-      hls.config.liveMaxLatencyDuration = next === 'ultra-low' ? 0.75 : next === 'stable' ? 3.0 : 1.0;
-      hls.config.maxLiveSyncPlaybackRate = next === 'ultra-low' ? 1.4 : next === 'stable' ? 1.05 : 1.3;
+      hls.config.liveSyncDuration = next === 'ultra-low' ? 0.35 : next === 'stable' ? 1.4 : 0.6;
+      hls.config.liveMaxLatencyDuration = next === 'ultra-low' ? 1.2 : next === 'stable' ? 3.5 : 2.2;
+      hls.config.maxLiveSyncPlaybackRate = next === 'ultra-low' ? 1.04 : 1.0;
     }
   }
 
@@ -1106,6 +1308,22 @@ export function App() {
   }
 
   function handlePrimaryPlayToggle() {
+    if (isVodTimeline) {
+      const video = nativeVideoRef.current;
+      if (!video) return;
+      if (video.paused) {
+        video.muted = muted;
+        video.volume = muted ? 0 : volume;
+        void video.play().catch(() => {
+          video.muted = true;
+          setAudioBlocked(true);
+          void video.play().catch(() => undefined);
+        });
+      } else {
+        video.pause();
+      }
+      return;
+    }
     if (isActive) {
       handleStop();
     } else {
@@ -1250,7 +1468,9 @@ export function App() {
         setMastheadOpen(false);
         setChromeHover(false);
       } else {
+        setAutoHideChrome(isCompactMobileInit);
         setMastheadOpen(true);
+        setChromeHover(false);
       }
       return;
     }
@@ -1353,9 +1573,174 @@ export function App() {
   const dvrAvailPct = dvrMax > 0 ? Math.min(100, Math.max(0, (dvrAvailable / dvrMax) * 100)) : 0;
   const dvrPosPct = dvrMax > 0 ? Math.min(100, Math.max(0, ((dvrMax - dvrBehind) / dvrMax) * 100)) : 100;
   const dvrCacheStartPct = Math.max(0, 100 - dvrAvailPct);
-  const scrubTrackBg = `linear-gradient(to right, rgba(255,255,255,0.08) 0%, rgba(255,255,255,0.08) ${dvrCacheStartPct}%, rgba(255,255,255,0.28) ${dvrCacheStartPct}%, rgba(255,255,255,0.28) ${dvrPosPct}%, rgba(255,37,130,0.72) ${dvrPosPct}%, rgba(255,37,130,0.72) 100%)`;
+  const scrubTrackBg = `linear-gradient(to right, #e2e2df 0%, #e2e2df ${dvrCacheStartPct}%, #090909 ${dvrCacheStartPct}%, #090909 ${dvrPosPct}%, #8c8c88 ${dvrPosPct}%, #8c8c88 100%)`;
+  const fsActive = isFullscreen || portraitFullscreen;
+  const activePreset = FILM_PRESETS[filterSpec.preset] ?? FILM_PRESETS.off!;
+  const activeLens = LENS_PRESETS[filterSpec.lens] ?? LENS_PRESETS.none!;
+  const activeGrainStock = GRAIN_STOCK_PRESETS[filterSpec.grainStock] ?? GRAIN_STOCK_PRESETS.none!;
+  const activePrint = PRINT_PRESETS[filterSpec.print || 'none'] ?? PRINT_PRESETS.none!;
+  const hasLensFx = activeLens.code > 0;
+  const hasPrintFx = activePrint.mode > 0 && (filterSpec.printAmount ?? 1) > 0.005;
+  const hasAnyFx =
+    filterSpec.preset !== 'off' || hasLensFx || hasPrintFx || filterSpec.grain > 0.005 || filterSpec.paper > 0.005;
+  const gpuFxActive =
+    isGpuLook(filterSpec.preset) || hasLensFx || hasPrintFx || filterSpec.grain > 0.005 || filterSpec.paper > 0.005;
+  const cssVideoFilter =
+    !gpuFxActive && activePreset.engine === 'grain' && activePreset.videoFilter && activePreset.videoFilter !== 'none'
+      ? activePreset.videoFilter
+      : undefined;
+
+  const visibleFxThumbItems = useMemo(() => {
+    if (fxTab === 'print') {
+      return PRINT_PRESET_IDS.filter((id) => id !== 'none').map((id) => ({
+        key: `print:${id}`,
+        id,
+        label: PRINT_PRESETS[id]!.label,
+        shortDesc: PRINT_PRESETS[id]!.shortDesc,
+        desc: PRINT_PRESETS[id]!.desc,
+        kind: 'print' as const,
+      }));
+    }
+    if (fxTab === 'lens') {
+      return LENS_PRESET_IDS.filter((id) => id !== 'none').map((id) => ({
+        key: `lens:${id}`,
+        id,
+        label: LENS_PRESETS[id]!.label,
+        shortDesc: LENS_PRESETS[id]!.shortDesc,
+        desc: LENS_PRESETS[id]!.desc,
+        kind: 'lens' as const,
+      }));
+    }
+    if (fxTab === 'grain') {
+      return GRAIN_STOCK_IDS.filter((id) => id !== 'none').map((id) => ({
+        key: `grain:${id}`,
+        id,
+        label: GRAIN_STOCK_PRESETS[id]!.label,
+        shortDesc: GRAIN_STOCK_PRESETS[id]!.shortDesc,
+        desc: GRAIN_STOCK_PRESETS[id]!.desc,
+        kind: 'grain' as const,
+      }));
+    }
+    return STUDIO_PRESET_IDS.map((id) => ({
+      key: `look:${id}`,
+      id,
+      label: FILM_PRESETS[id]!.label,
+      shortDesc: FILM_PRESETS[id]!.shortDesc,
+      desc: FILM_PRESETS[id]!.desc,
+      kind: 'look' as const,
+    }));
+  }, [fxTab]);
+
+  // Render live square effect thumbnails from the current video frame (same as wavey.baby), refreshing every 2.5s while FX drawer is open
+  useEffect(() => {
+    if (!fxOpen || view !== 'stage') return;
+    if (!gpuGraderRef.current) gpuGraderRef.current = new BitneedleGpuGrader();
+
+    const paintThumbs = () => {
+      if (document.hidden) return;
+      const src: HTMLVideoElement | HTMLCanvasElement | null =
+        nativeHls && isVideoProgramme ? nativeVideoRef.current : videoCanvasRef.current;
+      const items: Array<{
+        presetId?: string;
+        lensId?: string;
+        grainStockId?: string;
+        printId?: string;
+        canvas: HTMLCanvasElement;
+      }> = [];
+      for (const it of visibleFxThumbItems) {
+        const c = fxThumbMapRef.current.get(it.key);
+        if (!c) continue;
+        if (it.kind === 'print') items.push({ printId: it.id, canvas: c });
+        else if (it.kind === 'lens') items.push({ lensId: it.id, canvas: c });
+        else if (it.kind === 'grain') items.push({ grainStockId: it.id, canvas: c });
+        else items.push({ presetId: it.id, canvas: c });
+      }
+      if (items.length > 0 && gpuGraderRef.current) {
+        gpuGraderRef.current.renderThumbnails(src, items, { size: 120, mirror: false });
+      }
+    };
+
+    paintThumbs();
+    const tid = window.setTimeout(paintThumbs, 350);
+    const intervalId = window.setInterval(paintThumbs, 2500);
+    return () => {
+      window.clearTimeout(tid);
+      window.clearInterval(intervalId);
+    };
+  }, [fxOpen, view, nativeHls, isVideoProgramme, visibleFxThumbItems]);
+
+  // Drive real-time WebGL2 Bitneedle Look + Paper + 24fps Grain pass AND/OR lightweight 2D Grain & Paper overlays.
+  useEffect(() => {
+    const grainCanvas = grainCanvasRef.current;
+    const paperCanvas = paperCanvasRef.current;
+    const fxCanvas = fxCanvasRef.current;
+
+    if (!grainEngineRef.current) {
+      grainEngineRef.current = new CinemaGrainEngine();
+    }
+
+    const stageVideoVisible = view === 'stage' && ((nativeHls && isVideoProgramme) || hasVideo);
+
+    if (!stageVideoVisible || !hasAnyFx) {
+      grainEngineRef.current.removeTarget(grainCanvas);
+      grainCanvas?.classList.add('hidden');
+      paperCanvas?.classList.add('hidden');
+      return;
+    }
+
+    if (!gpuFxActive) {
+      grainEngineRef.current.setTarget(grainCanvas, filterSpec);
+      applyPaperOverlayCanvas(paperCanvas, filterSpec);
+      return;
+    }
+
+    // GPU look / paper preset fuses Look + Grain + Paper in one single WebGL2 draw call.
+    grainEngineRef.current.removeTarget(grainCanvas);
+    grainCanvas?.classList.add('hidden');
+    paperCanvas?.classList.add('hidden');
+
+    if (!fxCanvas) return;
+    if (!gpuGraderRef.current) {
+      gpuGraderRef.current = new BitneedleGpuGrader();
+    }
+    const grader = gpuGraderRef.current;
+    let rafId = 0;
+    let cancelled = false;
+
+    const tick = () => {
+      if (cancelled) return;
+      if (!document.hidden) {
+        const src: HTMLVideoElement | HTMLCanvasElement | null =
+          nativeHls && isVideoProgramme ? nativeVideoRef.current : videoCanvasRef.current;
+        if (src) {
+          const ready =
+            src instanceof HTMLVideoElement
+              ? src.readyState >= 2 && src.videoWidth > 0
+              : src.width > 0 && src.height > 0;
+          if (ready) {
+            grader.renderToCanvas(src, fxCanvas, filterSpec, 'theatre-stage', 1920);
+          }
+        }
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+
+    return () => {
+      cancelled = true;
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [view, nativeHls, isVideoProgramme, hasVideo, filterSpec, gpuFxActive, hasAnyFx]);
+
   const barsVisible =
-    view === 'signal' || !isActive || !autoHideChrome || chromeHover || mastheadOpen || versionsOpen || Boolean(reportToast);
+    view === 'signal' ||
+    (!isActive && !fsActive) ||
+    !autoHideChrome ||
+    chromeHover ||
+    mastheadOpen ||
+    versionsOpen ||
+    fxOpen ||
+    Boolean(reportToast);
   const showMasthead = barsVisible;
   const compactFormatLabel = (() => {
     if (nativeHls && isVideoProgramme) {
@@ -1425,7 +1810,10 @@ export function App() {
       >
         <div className="theatre-top-row">
           <div className="theatre-brand">
-            <a className="wavey-wordmark" href="/disco">WAVEY</a>
+            <a className="wavey-wordmark" href="/disco">
+              <img className="wavey-mark-icon" src={waveyMarkUrl} alt="" width={22} height={22} />
+              <span>WAVEY</span>
+            </a>
             {displayTitle && (
               <div className="programme-crumb">
                 <span className="sep">/</span>
@@ -1435,23 +1823,6 @@ export function App() {
           </div>
 
           <div className="header-nav-pills">
-            <button
-              type="button"
-              className={`icon-pill ${autoHideChrome ? 'active' : ''}`}
-              onClick={() => {
-                setAutoHideChrome((h) => {
-                  const next = !h;
-                  setMastheadOpen(!next);
-                  setChromeHover(false);
-                  return next;
-                });
-              }}
-              aria-pressed={autoHideChrome}
-              aria-label={autoHideChrome ? 'Keep bars visible' : 'Auto-hide bars unless touching/hovering'}
-              title={autoHideChrome ? 'Auto-hide on (tap to pin controls visible)' : 'Auto-hide controls unless touching/hovering'}
-            >
-              <ChromeHideIcon hidden={autoHideChrome} />
-            </button>
             <button
               type="button"
               className={`icon-pill send-metrics-pill ${reportState === 'sent' ? 'active' : ''}`}
@@ -1563,12 +1934,16 @@ export function App() {
         {/* Primary View: Minimal Widescreen Theatre Stage (video + audio-only) */}
         <div
           ref={screenRef}
-          className={`screen-frame ${isActive ? 'live' : ''} ${autoHideChrome ? 'autohide' : ''} ${portraitFullscreen ? 'portrait-fs' : ''}`}
+          className={`screen-frame ${isActive ? 'live' : ''} ${autoHideChrome ? 'autohide' : ''} ${fsActive && !barsVisible ? 'fs-idle' : ''} ${portraitFullscreen ? 'portrait-fs' : ''}`}
           style={{ display: view === 'stage' ? 'block' : 'none' }}
           onClick={(e) => {
-            if (!isActive || !autoHideChrome) return;
             const target = e.target as HTMLElement | null;
-            if (target?.closest('button, a, input, .transport-bar, .report-toast, .versions-popover')) return;
+            if (target?.closest('button, a, input, .transport-bar, .report-toast, .versions-popover, .fx-drawer')) return;
+            if (isVodTimeline && !autoHideChrome) {
+              handlePrimaryPlayToggle();
+              return;
+            }
+            if ((!isActive && !fsActive) || !autoHideChrome) return;
             if (mastheadOpen) {
               if (mastheadTimerRef.current !== null) {
                 window.clearTimeout(mastheadTimerRef.current);
@@ -1576,11 +1951,11 @@ export function App() {
               }
               setMastheadOpen(false);
             } else {
-              setMastheadOpen(true);
+              revealMasthead(false);
             }
           }}
-          onMouseEnter={() => {
-            if (autoHideChrome) setChromeHover(true);
+          onMouseMove={() => {
+            if (autoHideChrome) revealMasthead(false);
           }}
           onMouseLeave={() => {
             if (autoHideChrome) {
@@ -1592,15 +1967,40 @@ export function App() {
           <video
             ref={nativeVideoRef}
             className="stage-canvas"
-            autoPlay
+            autoPlay={!isVodTimeline}
             playsInline
             muted={muted}
+            onLoadedMetadata={(e) => {
+              if (isVodTimeline) setVodDuration(e.currentTarget.duration || 0);
+            }}
+            onTimeUpdate={(e) => {
+              if (isVodTimeline) setVodTime(e.currentTarget.currentTime || 0);
+            }}
+            onPlay={() => {
+              if (isVodTimeline) {
+                setVodPaused(false);
+                setState('playing');
+              }
+            }}
+            onPause={() => {
+              if (isVodTimeline) {
+                setVodPaused(true);
+                setState('stopped');
+              }
+            }}
+            onEnded={() => {
+              if (isVodTimeline && !vodLoop) {
+                setVodPaused(true);
+                setState('stopped');
+              }
+            }}
             style={{
               display: nativeHls && isVideoProgramme ? 'block' : 'none',
               width: '100%',
               height: '100%',
               background: '#000',
               objectFit: 'contain',
+              filter: cssVideoFilter,
             }}
           />
           <canvas
@@ -1608,7 +2008,29 @@ export function App() {
             className="stage-canvas"
             width={1280}
             height={720}
-            style={{ display: !(nativeHls && isVideoProgramme) && hasVideo ? 'block' : 'none' }}
+            style={{
+              display: !(nativeHls && isVideoProgramme) && hasVideo ? 'block' : 'none',
+              filter: cssVideoFilter,
+            }}
+          />
+          <canvas
+            ref={fxCanvasRef}
+            className="stage-canvas stage-fx-canvas"
+            style={{
+              display:
+                gpuFxActive && ((nativeHls && isVideoProgramme) || hasVideo) ? 'block' : 'none',
+            }}
+            aria-hidden="true"
+          />
+          <canvas
+            ref={grainCanvasRef}
+            className="stage-overlay-canvas hidden"
+            aria-hidden="true"
+          />
+          <canvas
+            ref={paperCanvasRef}
+            className="stage-overlay-canvas hidden"
+            aria-hidden="true"
           />
           <canvas
             ref={audioCanvasRef}
@@ -1696,10 +2118,246 @@ export function App() {
 
           {error && <div className="stage-error">{error}</div>}
 
+          {fxOpen && (
+            <div
+              ref={fxDrawerRef}
+              className="fx-drawer"
+              role="dialog"
+              aria-label="Theatre FX, Film Grain and Paper"
+              onMouseEnter={() => {
+                if (autoHideChrome) setChromeHover(true);
+              }}
+              onMouseLeave={() => {
+                if (autoHideChrome) {
+                  setChromeHover(false);
+                  scheduleHideMasthead();
+                }
+              }}
+            >
+              <div className="fx-drawer-head">
+                <div className="fx-tabs" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={fxTab === 'studio'}
+                    className={`fx-tab ${fxTab === 'studio' ? 'active' : ''}`}
+                    onClick={() => setFxTab('studio')}
+                  >
+                    Looks <span className="fx-tab-count">{STUDIO_PRESET_IDS.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={fxTab === 'print'}
+                    className={`fx-tab ${fxTab === 'print' ? 'active' : ''}`}
+                    onClick={() => setFxTab('print')}
+                  >
+                    Print <span className="fx-tab-count">{PRINT_PRESET_IDS.length - 1}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={fxTab === 'lens'}
+                    className={`fx-tab ${fxTab === 'lens' ? 'active' : ''}`}
+                    onClick={() => setFxTab('lens')}
+                  >
+                    Glass <span className="fx-tab-count">{LENS_PRESET_IDS.length - 1}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={fxTab === 'grain'}
+                    className={`fx-tab ${fxTab === 'grain' ? 'active' : ''}`}
+                    onClick={() => setFxTab('grain')}
+                  >
+                    35mm grain <span className="fx-tab-count">{GRAIN_STOCK_IDS.length - 1}</span>
+                  </button>
+                </div>
+                <span className="fx-desc">
+                  Look: {activePreset.label} · Print: {hasPrintFx ? activePrint.label : 'Off'} · Glass:{' '}
+                  {activeLens.label} · Grain:{' '}
+                  {filterSpec.grain > 0.005
+                    ? `${activeGrainStock.id !== 'none' ? activeGrainStock.label : 'Custom'} (${Math.round(filterSpec.grain * 100)}%)`
+                    : 'Off'}
+                </span>
+                <div className="fx-head-actions">
+                  {hasAnyFx && (
+                    <button
+                      type="button"
+                      className="fx-reset-btn"
+                      onClick={() =>
+                        setFilterSpec({
+                          preset: 'off',
+                          lens: 'none',
+                          grainStock: 'none',
+                          print: 'none',
+                          intensity: 1.0,
+                          grain: 0,
+                          paper: 0,
+                          printAmount: 1.0,
+                        })
+                      }
+                    >
+                      Reset
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="fx-close-btn"
+                    onClick={() => setFxOpen(false)}
+                    aria-label="Close FX panel"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+
+              <div className="fx-thumb-strip" role="list" aria-label="Visual effects">
+                {visibleFxThumbItems.map((item) => {
+                  const isItemActive =
+                    item.kind === 'print'
+                      ? (filterSpec.print || 'none') === item.id
+                      : item.kind === 'lens'
+                        ? filterSpec.lens === item.id
+                        : item.kind === 'grain'
+                          ? filterSpec.grainStock === item.id
+                          : filterSpec.preset === item.id;
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      role="listitem"
+                      aria-pressed={isItemActive}
+                      className={`fx-thumb-card ${isItemActive ? 'active' : ''}`}
+                      onClick={() => {
+                        if (item.kind === 'print') {
+                          const pDef = PRINT_PRESETS[item.id]!;
+                          setFilterSpec((cur) =>
+                            (cur.print || 'none') === item.id
+                              ? { ...cur, print: 'none' }
+                              : { ...cur, print: item.id, printAmount: pDef.defaultAmount ?? 1.0 },
+                          );
+                        } else if (item.kind === 'lens') {
+                          setFilterSpec((cur) => ({ ...cur, lens: cur.lens === item.id ? 'none' : item.id }));
+                        } else if (item.kind === 'grain') {
+                          const gDef = GRAIN_STOCK_PRESETS[item.id]!;
+                          setFilterSpec((cur) =>
+                            cur.grainStock === item.id
+                              ? { ...cur, grainStock: 'none', grain: 0 }
+                              : { ...cur, grainStock: item.id, grain: gDef.defaultGrain },
+                          );
+                        } else {
+                          const p = FILM_PRESETS[item.id]!;
+                          setFilterSpec((cur) =>
+                            cur.preset === item.id
+                              ? { ...cur, preset: 'off' }
+                              : {
+                                  ...cur,
+                                  preset: item.id,
+                                  intensity: p.defaultIntensity ?? 1.0,
+                                  grain: cur.grainStock !== 'none' ? cur.grain : p.defaultGrain ?? 0,
+                                },
+                          );
+                        }
+                      }}
+                      title={item.desc}
+                    >
+                      <div className="fx-thumb-media">
+                        <canvas
+                          ref={(el) => {
+                            if (el) fxThumbMapRef.current.set(item.key, el);
+                            else fxThumbMapRef.current.delete(item.key);
+                          }}
+                          width={120}
+                          height={120}
+                          className="fx-thumb-canvas"
+                        />
+                        {isItemActive && <span className="fx-thumb-badge">On</span>}
+                      </div>
+                      <div className="fx-thumb-meta">
+                        <span className="fx-thumb-label">{item.label}</span>
+                        <span className="fx-thumb-desc">{item.shortDesc}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="fx-sliders-row">
+                <label className={`fx-slider ${filterSpec.preset === 'off' ? 'dim' : ''}`}>
+                  <span>Look</span>
+                  <input
+                    type="range"
+                    min={5}
+                    max={100}
+                    step={1}
+                    disabled={filterSpec.preset === 'off'}
+                    value={Math.round(filterSpec.intensity * 100)}
+                    onChange={(e) =>
+                      setFilterSpec((cur) => ({
+                        ...cur,
+                        intensity: Number(e.target.value) / 100,
+                      }))
+                    }
+                  />
+                  <span className="num">{Math.round(filterSpec.intensity * 100)}%</span>
+                </label>
+
+                <label className={`fx-slider ${!hasPrintFx ? 'dim' : ''}`}>
+                  <span>Print</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    disabled={!filterSpec.print || filterSpec.print === 'none'}
+                    value={Math.round((filterSpec.printAmount ?? 1) * 100)}
+                    onChange={(e) =>
+                      setFilterSpec((cur) => ({
+                        ...cur,
+                        printAmount: Number(e.target.value) / 100,
+                      }))
+                    }
+                  />
+                  <span className="num">{Math.round((filterSpec.printAmount ?? 1) * 100)}%</span>
+                </label>
+
+                <label className="fx-slider">
+                  <span>35mm grain</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={Math.round(filterSpec.grain * 100)}
+                    onChange={(e) => {
+                      const next = Number(e.target.value) / 100;
+                      setFilterSpec((cur) => ({
+                        ...cur,
+                        grain: next,
+                        grainStock: next <= 0.005 ? 'none' : cur.grainStock === 'none' ? '250d' : cur.grainStock,
+                      }));
+                    }}
+                  />
+                  <span className="num">{Math.round(filterSpec.grain * 100)}%</span>
+                </label>
+              </div>
+            </div>
+          )}
+
           <div
             className={`transport-bar ${barsVisible ? 'visible' : 'hidden'}`}
+            onMouseEnter={() => {
+              if (autoHideChrome) setChromeHover(true);
+            }}
+            onMouseLeave={() => {
+              if (autoHideChrome) {
+                setChromeHover(false);
+                scheduleHideMasthead();
+              }
+            }}
             onTouchStart={() => {
-              if (view === 'stage' && autoHideChrome) setMastheadOpen(true);
+              if (view === 'stage' && autoHideChrome) revealMasthead(false);
             }}
           >
             <div className="transport-main-row">
@@ -1707,26 +2365,37 @@ export function App() {
                 <button
                   className="ctrl-btn"
                   onClick={handlePrimaryPlayToggle}
-                  aria-label={isActive ? 'Stop' : 'Play'}
-                  title={isActive ? 'Stop' : 'Play'}
+                  aria-label={isVodTimeline ? (isActive ? 'Pause' : 'Play') : isActive ? 'Stop' : 'Play'}
+                  title={isVodTimeline ? (isActive ? 'Pause' : 'Play') : isActive ? 'Stop' : 'Play'}
                 >
-                  {isActive ? <StopIcon /> : <PlayIcon size={14} />}
+                  {isVodTimeline ? (isActive ? <PauseIcon /> : <PlayIcon size={14} />) : isActive ? <StopIcon /> : <PlayIcon size={14} />}
                 </button>
 
-                <button
-                  className={`live-dot-btn ${isActive && !isBehindLive ? 'on' : ''} ${isBehindLive ? 'behind' : ''}`}
-                  onClick={() => (isActive ? handleCatchUpToLive() : handlePrimaryPlayToggle())}
-                  title={isBehindLive ? 'Catch up to live edge' : isActive ? 'Snap to live edge' : 'Play'}
-                >
-                  <span className="live-dot" />
-                  <span>
-                    {state === 'connecting' || state === 'buffering'
-                      ? state
-                      : isBehindLive
-                        ? 'Catch up'
-                        : 'LIVE'}
-                  </span>
-                </button>
+                {isVodTimeline ? (
+                  <button
+                    type="button"
+                    className={`ctrl-btn ${vodLoop ? 'active' : ''}`}
+                    onClick={() => setVodLoop((l) => !l)}
+                    title="Loop video"
+                  >
+                    Loop
+                  </button>
+                ) : (
+                  <button
+                    className={`live-dot-btn ${isActive && !isBehindLive ? 'on' : ''} ${isBehindLive ? 'behind' : ''}`}
+                    onClick={() => (isActive ? handleCatchUpToLive() : handlePrimaryPlayToggle())}
+                    title={isBehindLive ? 'Catch up to live edge' : isActive ? 'Snap to live edge' : 'Play'}
+                  >
+                    <span className="live-dot" />
+                    <span>
+                      {state === 'connecting' || state === 'buffering'
+                        ? state
+                        : isBehindLive
+                          ? 'Catch up'
+                          : 'LIVE'}
+                    </span>
+                  </button>
+                )}
 
                 <div className="vol-wrap">
                   <button
@@ -1750,34 +2419,55 @@ export function App() {
                 </div>
               </div>
 
-              {isActive && (
-                <div className="dvr-wrap dvr-desktop" title={`30s live back-cache (${Math.round(dvrAvailable)}s buffered)`}>
+              {isVodTimeline ? (
+                <div className="dvr-wrap dvr-desktop">
+                  <span className="dvr-offset num">{fmtVodTime(vodTime)}</span>
                   <input
                     className="dvr-slider"
                     type="range"
-                    aria-label="30-second live back-cache scrub"
+                    aria-label="Seek video timeline"
                     min={0}
-                    max={dvrMax}
-                    step={0.5}
-                    value={Math.max(0, Math.min(dvrMax, dvrMax - dvrBehind))}
-                    disabled={dvrAvailable < 1}
-                    style={{ background: scrubTrackBg }}
-                    onPointerDown={() => {
-                      scrubDraggingRef.current = true;
+                    max={vodDuration || 1}
+                    step={0.1}
+                    value={Math.min(vodDuration || 1, vodTime)}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setVodTime(next);
+                      if (nativeVideoRef.current) nativeVideoRef.current.currentTime = next;
                     }}
-                    onPointerUp={(e) => {
-                      scrubDraggingRef.current = false;
-                      commitScrub(Number((e.target as HTMLInputElement).value));
-                    }}
-                    onKeyUp={(e) => {
-                      commitScrub(Number((e.target as HTMLInputElement).value));
-                    }}
-                    onChange={(e) => handleScrubInput(Number(e.target.value))}
                   />
-                  <span className={`dvr-offset num ${isTimeshifted ? 'behind' : ''}`}>
-                    {isTimeshifted ? `-${Math.round(dvrBehind)}s` : `${Math.round(dvrAvailable)}s`}
-                  </span>
+                  <span className="dvr-offset num">{fmtVodTime(vodDuration)}</span>
                 </div>
+              ) : (
+                isActive && (
+                  <div className="dvr-wrap dvr-desktop" title={`30s live back-cache (${Math.round(dvrAvailable)}s buffered)`}>
+                    <input
+                      className="dvr-slider"
+                      type="range"
+                      aria-label="30-second live back-cache scrub"
+                      min={0}
+                      max={dvrMax}
+                      step={0.5}
+                      value={Math.max(0, Math.min(dvrMax, dvrMax - dvrBehind))}
+                      disabled={dvrAvailable < 1}
+                      style={{ background: scrubTrackBg }}
+                      onPointerDown={() => {
+                        scrubDraggingRef.current = true;
+                      }}
+                      onPointerUp={(e) => {
+                        scrubDraggingRef.current = false;
+                        commitScrub(Number((e.target as HTMLInputElement).value));
+                      }}
+                      onKeyUp={(e) => {
+                        commitScrub(Number((e.target as HTMLInputElement).value));
+                      }}
+                      onChange={(e) => handleScrubInput(Number(e.target.value))}
+                    />
+                    <span className={`dvr-offset num ${isTimeshifted ? 'behind' : ''}`}>
+                      {isTimeshifted ? `-${Math.round(dvrBehind)}s` : `${Math.round(dvrAvailable)}s`}
+                    </span>
+                  </div>
+                )
               )}
 
               <div className="transport-group transport-right">
@@ -1844,27 +2534,42 @@ export function App() {
                 )}
                 <button
                   type="button"
-                  className={`ctrl-btn hide-btn-desktop ${autoHideChrome ? 'active' : ''}`}
+                  className={`ctrl-btn fx-toggle-btn ${fxOpen || hasAnyFx ? 'active' : ''}`}
                   onClick={() => {
-                    setAutoHideChrome((h) => {
-                      const next = !h;
-                      setMastheadOpen(!next);
-                      setChromeHover(false);
-                      return next;
-                    });
+                    setVersionsOpen(false);
+                    setFxOpen((v) => !v);
                   }}
-                  aria-pressed={autoHideChrome}
-                  aria-label={autoHideChrome ? 'Keep bars visible' : 'Hide bars unless hovering'}
-                  title={autoHideChrome ? 'Auto-hide on (click to pin bars visible)' : 'Hide bars unless hovering'}
+                  aria-expanded={fxOpen}
+                  aria-label="Looks, print effects, glass, and 35mm grain"
+                  title={
+                    hasAnyFx
+                      ? `FX active (${[
+                          filterSpec.preset !== 'off' ? activePreset.label : '',
+                          hasPrintFx ? activePrint.label : '',
+                          hasLensFx ? activeLens.label : '',
+                          filterSpec.grain > 0.005 ? `Grain ${Math.round(filterSpec.grain * 100)}%` : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')})`
+                      : 'Looks, print effects, glass, and 35mm grain'
+                  }
                 >
-                  <ChromeHideIcon hidden={autoHideChrome} />
+                  <span className="num" style={{ fontSize: 11, fontWeight: 600 }}>
+                    {filterSpec.preset !== 'off'
+                      ? `FX · ${activePreset.label}`
+                      : hasPrintFx
+                        ? `FX · ${activePrint.label}`
+                        : hasAnyFx
+                          ? 'FX · On'
+                          : 'FX'}
+                  </span>
                 </button>
                 <button
-                  className={`ctrl-btn ${portraitFullscreen ? 'active' : ''}`}
+                  className={`ctrl-btn ${fsActive ? 'active' : ''}`}
                   onClick={handleToggleFullscreen}
-                  aria-label={portraitFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-                  aria-pressed={portraitFullscreen}
-                  title={portraitFullscreen ? 'Exit portrait fullscreen' : 'Fullscreen (rotates on portrait phones & hides menu)'}
+                  aria-label={fsActive ? 'Exit fullscreen' : 'Fullscreen'}
+                  aria-pressed={fsActive}
+                  title={fsActive ? 'Exit fullscreen' : 'Fullscreen (auto-hides controls)'}
                 >
                   <FullscreenIcon />
                 </button>
@@ -2153,6 +2858,22 @@ function PlayIcon({ size = 20 }: { size?: number }) {
   );
 }
 
+function fmtVodTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00';
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function PauseIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <rect x="3" y="2" width="3.5" height="12" />
+      <rect x="9.5" y="2" width="3.5" height="12" />
+    </svg>
+  );
+}
+
 function StopIcon() {
   return (
     <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -2185,7 +2906,7 @@ function FullscreenIcon() {
   );
 }
 
-/* ---------- Ultra-Minimal Dark-Black + Subtle-Pink Audio Scope ---------- */
+/* ---------- Architectural Monochrome + Sparing-Colour Audio Scope ---------- */
 
 function drawIdleScope(canvas: HTMLCanvasElement | null): void {
   if (!canvas) return;
@@ -2193,20 +2914,27 @@ function drawIdleScope(canvas: HTMLCanvasElement | null): void {
   if (!ctx) return;
   const w = canvas.width;
   const h = canvas.height;
+  const midY = Math.round(h / 2) + 0.5;
   ctx.clearRect(0, 0, w, h);
 
-  const grad = ctx.createLinearGradient(0, 0, w, 0);
-  grad.addColorStop(0, 'rgba(255, 37, 130, 0)');
-  grad.addColorStop(0.25, 'rgba(255, 37, 130, 0.14)');
-  grad.addColorStop(0.5, 'rgba(255, 160, 206, 0.22)');
-  grad.addColorStop(0.75, 'rgba(255, 37, 130, 0.14)');
-  grad.addColorStop(1, 'rgba(255, 37, 130, 0)');
-  ctx.strokeStyle = grad;
+  // Subtle architectural baseline and calibrated tick marks on the carbon matte
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
   ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.moveTo(0, h / 2);
-  ctx.lineTo(w, h / 2);
+  ctx.moveTo(w * 0.08, midY);
+  ctx.lineTo(w * 0.92, midY);
   ctx.stroke();
+
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
+  const ticks = 16;
+  for (let i = 0; i <= ticks; i++) {
+    const x = Math.round(w * 0.08 + ((w * 0.84) * i) / ticks) + 0.5;
+    const tickH = i % 4 === 0 ? 7 : 3;
+    ctx.beginPath();
+    ctx.moveTo(x, midY - tickH);
+    ctx.lineTo(x, midY + tickH);
+    ctx.stroke();
+  }
 }
 
 function drawMinimalScope(canvas: HTMLCanvasElement | null, m: AudioMeterFrame, phase: number): void {
@@ -2218,20 +2946,20 @@ function drawMinimalScope(canvas: HTMLCanvasElement | null, m: AudioMeterFrame, 
   const midY = h * 0.5;
   ctx.clearRect(0, 0, w, h);
 
-  const energy = Math.max(0, Math.min(1, (m.lufs + 48) / 36));
-  const aura = ctx.createRadialGradient(w * 0.5, midY, 10, w * 0.5, midY, w * 0.42);
-  aura.addColorStop(0, `rgba(255, 37, 130, ${(0.04 + energy * 0.11).toFixed(3)})`);
-  aura.addColorStop(0.55, `rgba(255, 37, 130, ${(0.015 + energy * 0.04).toFixed(3)})`);
-  aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
-  ctx.fillStyle = aura;
-  ctx.fillRect(0, 0, w, h);
+  // Fine calibration baseline
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, Math.round(midY) + 0.5);
+  ctx.lineTo(w, Math.round(midY) + 0.5);
+  ctx.stroke();
 
   const bands = m.bands;
   const n = Math.max(1, bands.length);
   const layers = [
-    { amp: 0.26, stroke: 'rgba(255, 37, 130, 0.22)', width: 2.2, shift: -0.6 },
-    { amp: 0.19, stroke: 'rgba(255, 92, 168, 0.48)', width: 1.4, shift: 0 },
-    { amp: 0.13, stroke: 'rgba(255, 226, 240, 0.78)', width: 1.0, shift: 0.5 },
+    { amp: 0.25, stroke: 'rgba(14, 116, 144, 0.55)', width: 1.5, shift: -0.6 },
+    { amp: 0.18, stroke: 'rgba(217, 22, 99, 0.45)', width: 1.2, shift: 0 },
+    { amp: 0.13, stroke: 'rgba(255, 255, 255, 0.9)', width: 1.15, shift: 0.5 },
   ];
 
   for (const layer of layers) {
@@ -2281,28 +3009,10 @@ function MenuPeekIcon() {
     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <path d="M3 5H13" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
       <path d="M5.5 8.5H13" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" opacity="0.72" />
-      <circle cx="3.2" cy="8.5" r="1" fill="#ff2582" />
+      <circle cx="3.2" cy="8.5" r="1" fill="#090909" />
       <path d="M3 12H13" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" opacity="0.5" />
     </svg>
   );
 }
 
-function ChromeHideIcon({ hidden }: { hidden: boolean }) {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      {hidden ? (
-        <>
-          <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
-          <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
-          <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
-          <line x1="1" y1="1" x2="23" y2="23" />
-        </>
-      ) : (
-        <>
-          <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8Z" />
-          <circle cx="12" cy="12" r="3" />
-        </>
-      )}
-    </svg>
-  );
-}
+

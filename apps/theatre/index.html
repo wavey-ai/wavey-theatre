@@ -1,14 +1,36 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="color-scheme" content="dark" />
-  <meta name="theme-color" content="#07070b" />
-  <title>WAVEY</title>
+  <meta name="color-scheme" content="light" />
+  <meta name="theme-color" content="#111113" />
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
+  <title>WAVEY · Theatre</title>
 </head>
 <body>
-  <div id="root"></div>
+  <div id="root">
+    <div class="theatre-preloader" role="status" aria-live="polite">
+      <div class="theatre-preloader-sheet">
+        <div class="theatre-preloader-head">
+          <span class="theatre-preloader-mark">WAVEY</span>
+          <span class="theatre-preloader-tag">THEATRE BOOT</span>
+        </div>
+        <div class="theatre-preloader-body">
+          <div class="theatre-preloader-line">NEEDLETAIL MEDIA STAGE · LOW-LATENCY TRANSPORT</div>
+          <div class="theatre-preloader-track" aria-hidden="true">
+            <span class="theatre-preloader-bar"></span>
+          </div>
+          <div class="theatre-preloader-grid">
+            <div><span class="k">TRANSPORT</span><span class="v">LL-HLS / QUIC</span></div>
+            <div><span class="k">AUDIO</span><span class="v">48 KHZ WORKLET</span></div>
+            <div><span class="k">STATUS</span><span class="v">SYNCING</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
   <script type="module" src="/src/main.tsx"></script>
 </body>
 </html>
